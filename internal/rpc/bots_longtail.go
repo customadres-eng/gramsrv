@@ -16,6 +16,7 @@ import (
 	"github.com/iamxvbaba/td/tg"
 
 	"telesrv/internal/domain"
+	"telesrv/internal/safehttp"
 )
 
 func (r *Router) resolveBotUserForViewer(ctx context.Context, viewerID int64, bot tg.InputUserClass) (domain.User, error) {
@@ -560,7 +561,12 @@ func (r *Router) onBotsSetCustomVerification(ctx context.Context, req *tg.BotsSe
 		CallerUserID:  userID,
 	}
 	if description, ok := req.GetCustomDescription(); ok {
-		setRequest.CustomDescription = description
+		// The service persists plain text. Do not acknowledge rich text whose
+		// entities would be lost; full rich verification is a separate feature.
+		if len(description.Entities) != 0 {
+			return false, botVerifierForbiddenErr()
+		}
+		setRequest.CustomDescription = description.Text
 	}
 	// Shape-only validation at the edge (peer kind, description length, revoke that
 	// still carries a description) so a malformed request gets a deterministic TL
@@ -837,7 +843,8 @@ func checkBotDownloadFileParams(ctx context.Context, fileName, rawURL string) bo
 		return false
 	}
 	client := &http.Client{
-		Timeout: 3 * time.Second,
+		Timeout:   3 * time.Second,
+		Transport: &http.Transport{Proxy: nil, DialContext: safehttp.DialContext, DisableKeepAlives: true},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 3 || req.URL == nil || req.URL.Scheme != "https" || !downloadURLHostAllowed(req.Context(), req.URL) {
 				return http.ErrUseLastResponse
@@ -885,10 +892,7 @@ func downloadURLHostAllowed(ctx context.Context, u *url.URL) bool {
 }
 
 func publicDownloadIP(ip net.IP) bool {
-	if ip == nil {
-		return false
-	}
-	return !(ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalMulticast() || ip.IsLinkLocalUnicast())
+	return safehttp.PublicIP(ip)
 }
 
 func downloadExtensionAllowed(fileName, urlPath string) bool {

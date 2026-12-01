@@ -36,6 +36,7 @@
 | Метод | `http(s)://<host>/bot<TOKEN>/<METHOD>` |
 | Скачивание файлов | `http(s)://<host>/file/bot<TOKEN>/<file_path>` |
 | Настройка слушателя | `TELESRV_BOT_API_ADDR`; пустое значение отключает шлюз |
+| Публичный адрес, который показывает BotFather | `TELESRV_BOT_API_PUBLIC_URL`; пустое значение — не показывать |
 | Лимит тела запроса | 25 MiB файла + 1 MiB служебных данных (`FILE_TOO_BIG`) |
 | Content-Type | `application/json`, `multipart/form-data`, `application/x-www-form-urlencoded` |
 
@@ -125,8 +126,6 @@ credential, ровно как на официальном шлюзе.
 | `USER_PERMISSION_DENIED` | 403 | emoji status без нужного разрешения пользователя |
 | `PREMIUM_ACCOUNT_REQUIRED` | 400 | emoji status без Premium |
 | `PREMIUM_GIFT_SELF_INVALID`, `PREMIUM_GIFT_CODE_INVALID`, `BALANCE_TOO_LOW`, `STAR_COUNT_INVALID`, `MONTH_COUNT_INVALID` | 400 | проблемы подарка Premium |
-| `GIFT_ID_INVALID`, `GIFT_NOT_AVAILABLE`, `GIFT_UPGRADE_UNAVAILABLE` | 400 | непригодный подарок или апгрейд |
-| `STAR_GIFT_UNAVAILABLE` | 500 | каталог или журнал подарков недоступны |
 | `IDEMPOTENCY_KEY_INVALID` | 400 | конфликт `request_id`/`Idempotency-Key` либо плохой charset/длина |
 | `PAYMENT_FORM_INVALID` | 400 | платёжная форма отклонена |
 | `CHAT_WRITE_FORBIDDEN`, `CHAT_ADMIN_REQUIRED` | 400 | не хватает прав |
@@ -136,7 +135,7 @@ credential, ровно как на официальном шлюзе.
 
 ## Сводка методов
 
-Реализовано (39 методов + 1 файловый маршрут):
+Реализовано (40 методов + 1 файловый маршрут):
 
 | Группа | Методы |
 |---|---|
@@ -145,7 +144,8 @@ credential, ровно как на официальном шлюзе.
 | Текст | `sendMessage`, `sendRichMessage` |
 | Медиа | `sendPhoto`, `sendAnimation`, `sendAudio`, `sendDocument`, `sendLivePhoto`, `sendSticker`, `sendVideo`, `sendVideoNote`, `sendVoice` |
 | Гео | `sendContact`, `sendLocation`, `sendVenue` |
-| Правка/удаление | `editMessageText`, `deleteMessage` |
+| Правка/удаление | `editMessageText`, `editMessageCaption`, `editMessageReplyMarkup`, `deleteMessage` |
+| Действия в чате | `sendChatAction` |
 | Правка/удаление ephemeral | `editEphemeralMessageText`, `editEphemeralMessageMedia`, `editEphemeralMessageCaption`, `editEphemeralMessageReplyMarkup`, `deleteEphemeralMessage` |
 | Callback | `answerCallbackQuery` |
 | Файлы | `getFile`, `GET /file/bot<TOKEN>/<file_path>` |
@@ -153,7 +153,6 @@ credential, ровно как на официальном шлюзе.
 | Меню и статус | `setChatMenuButton`, `getChatMenuButton`, `setUserEmojiStatus` |
 | Web apps и inline | `answerWebAppQuery`, `savePreparedInlineMessage` |
 | Платежи | `giftPremiumSubscription` |
-| Подарки | `getAvailableGifts`, `sendGift` |
 | Заблокировано по design | `answerShippingQuery` (HTTP 501) |
 
 ## Обновления
@@ -380,7 +379,7 @@ Ephemeral-сообщения (Bot API 10.2) видны только получа
 
 ### `editMessageText`
 
-Единственный метод правки. Покрывает и обычный текст, и rich-текст, и
+Основной метод правки. Покрывает и обычный текст, и rich-текст, и
 сообщения чата, и inline-сообщения.
 
 | Параметр | Тип | Комментарий |
@@ -397,9 +396,40 @@ Ephemeral-сообщения (Bot API 10.2) видны только получа
 обновлённый `Message`. Правка, ничего не меняющая, даёт
 `MESSAGE_NOT_MODIFIED`.
 
-Методов `editMessageCaption`, `editMessageMedia`, `editMessageReplyMarkup`,
-`editMessageLiveLocation` и `stopMessageLiveLocation` нет — используйте
-`editMessageText` (или ephemeral-варианты).
+### `editMessageCaption`
+
+| Параметр | Тип | Комментарий |
+|---|---|---|
+| `chat_id` + `message_id` | | обязательно; `inline_message_id` пока не поддерживается (`INLINE_MESSAGE_ID_UNSUPPORTED`) |
+| `caption` | строка | до 1024 символов; отсутствие или пустая строка убирает подпись |
+| `parse_mode`, `caption_entities` | | как в `sendPhoto` |
+| `reply_markup` | объект | только inline; отсутствие сохраняет клавиатуру, пустое значение снимает |
+
+Подпись есть только у сообщения с фото или документом (фото, видео, анимация,
+аудио, голосовое, файл); для текстового сообщения возвращается
+`MESSAGE_HAS_NO_CAPTION`. Возвращает обновлённый `Message`. Работает в личных
+чатах и в каналах/супергруппах.
+
+### `editMessageReplyMarkup`
+
+`chat_id` + `message_id` (без `inline_message_id`) и необязательный inline
+`reply_markup`. Меняется только клавиатура; отсутствие `reply_markup` её
+убирает. Возвращает обновлённый `Message`.
+
+Методов `editMessageMedia`, `editMessageLiveLocation` и
+`stopMessageLiveLocation` нет — используйте `editMessageText` (или
+ephemeral-варианты).
+
+### `sendChatAction`
+
+| Параметр | Тип | Комментарий |
+|---|---|---|
+| `chat_id` | целое | личный чат или канал/супергруппа, где бот состоит |
+| `action` | строка | `typing`, `upload_photo`, `record_video`, `upload_video`, `record_voice`, `upload_voice`, `upload_document`, `choose_sticker`, `find_location`, `record_video_note`, `upload_video_note` |
+| `message_thread_id` | целое | тема форума, необязательно |
+
+Возвращает `true`. Статус временный, как MTProto `messages.setTyping`: ничего
+не сохраняется. `business_connection_id` не поддерживается.
 
 ### `deleteMessage`
 
@@ -447,10 +477,18 @@ Ephemeral-сообщения (Bot API 10.2) видны только получа
 `certificate` (и любая загруженная часть сертификата) отклоняется с
 `CERTIFICATE_PINNING_UNSUPPORTED` — нужен публично доверенный сертификат.
 `ip_address` отклоняется с `IP_ADDRESS_UNSUPPORTED`: шлюз использует
-сконфигурированный список адресов.
+список адресов DNS. Перед каждым соединением все полученные IP должны быть
+публичными: loopback, частные, link-local и зарезервированные адреса блокируются.
+Соединение идёт с проверенным числовым IP, переменные HTTP-прокси игнорируются.
+Для доверенных ботов, которым нужны внутренние адреса, можно явно включить
+`TELESRV_BOT_API_WEBHOOK_ALLOW_PRIVATE_NETWORKS=true`. Это даёт **каждому боту**
+доступ к внутренней сети сервера; на многопользовательских серверах оставьте
+настройку выключенной. Ошибки доставки видны в `getWebhookInfo`; повторы
+выполняются в обычном порядке.
 
-Установка webhook во время long-polling `getUpdates` или во время доставки
-возвращает `409 CONFLICT`.
+Установка webhook во время long-polling `getUpdates` возвращает
+`409 CONFLICT`. Во время доставки `setWebhook` ждёт её завершения до 20 секунд
+и возвращает `409 CONFLICT`, только если доставка всё ещё идёт.
 
 Поведение доставки:
 
@@ -474,8 +512,8 @@ Ephemeral-сообщения (Bot API 10.2) видны только получа
 
 ### `deleteWebhook`
 
-`drop_pending_updates` необязателен. Во время активной доставки возвращает
-`409`.
+`drop_pending_updates` необязателен. Как и `setWebhook`, ждёт завершения
+текущей доставки до 20 секунд и возвращает `409`, только если она всё ещё идёт.
 
 ## Методы: меню, emoji status и web apps
 
@@ -510,109 +548,6 @@ inline). Другие типы результатов — `RESULT_TYPE_INVALID`.
 `allow_channel_chats`. Возвращает `{id, expiration_date}`.
 
 ## Методы: платежи
-
-### `getAvailableGifts`
-
-Каталог подарков, доступных боту. Параметров нет.
-
-Возвращает объект `Gifts` с массивом `gifts`. Каждый элемент — объект `Gift`:
-
-| Поле | Тип | Когда присутствует |
-|---|---|---|
-| `id` | строка | всегда; этот `id` передаётся в `gift_id` при отправке подарка |
-| `sticker` | `Sticker` | всегда, если у подарка есть стикер |
-| `star_count` | целое | всегда; цена подарка в Stars |
-| `upgrade_star_count` | целое | только пока апгрейд до collectible реально доступен |
-| `total_count` | целое | только для limited-подарков |
-| `remaining_count` | целое | только для limited-подарков |
-
-```json
-{
-  "ok": true,
-  "result": {
-    "gifts": [
-      {
-        "id": "123456789",
-        "sticker": {"file_id": "...", "type": "regular", "width": 512, "height": 512},
-        "star_count": 15,
-        "upgrade_star_count": 10,
-        "total_count": 1000,
-        "remaining_count": 734
-      }
-    ]
-  }
-}
-```
-
-Источник данных — тот же включённый каталог, что отдаёт MTProto
-`payments.getStarGifts`, поэтому `id` отсюда принимает и MTProto-чекаут.
-`upgrade_star_count` опускается, когда supply уникальных подарков исчерпан:
-цена, которую сервер потом отвергнет, хуже отсутствующего поля.
-`total_count` и `remaining_count` — инвентарь limited-подарка; у unlimited их
-нет.
-
-Список намеренно не фильтруется по доступности: распроданный подарок и подарок,
-который ещё не вышел, остаются в выдаче, и именно `remaining_count` говорит
-боту, что покупать сейчас нельзя. Проверка доступности живёт в транзакции
-покупки подарка.
-
-Нормальная схема работы — не хардкодить `id`, а читать его отсюда:
-
-```
-getAvailableGifts() → gifts[] → выбрать gift → gift.id → отправить подарок
-```
-
-Если каталог не подключён, метод отвечает HTTP `501 METHOD_NOT_FOUND`.
-
-### `sendGift`
-
-Покупает звездный подарок из Stars-баланса бота и отправляет его пользователю или
-каналу. Отвечает `true`.
-
-| Параметр | Тип | Комментарий |
-|---|---|---|
-| `gift_id` | строка | обязателен; `id` из `getAvailableGifts` |
-| `user_id` | целое | получатель-пользователь; взаимно исключён с `chat_id` |
-| `chat_id` | целое | получатель-канал (`-100...`); взаимно исключён с `user_id` |
-| `pay_for_upgrade` | bool | докупить апгрейд подарка до collectible |
-| `text` | строка | до 128 символов, показывается вместе с подарком |
-| `text_parse_mode`, `text_entities` | | ограниченный набор entity |
-| `request_id` | строка | расширение telesrv для идемпотентности |
-
-Ровно один из `user_id` / `chat_id` обязателен: оба пусты — `CHAT_ID_INVALID`,
-оба заданы — тоже `CHAT_ID_INVALID`. Подарок боту самому себе, другому боту,
-замороженному или системному аккаунту — `USER_ID_INVALID`. В канале бот должен
-иметь доступ, иначе `CHAT_ID_INVALID`: подарок в канале не проходит через обычную
-проверку прав отправки сообщений, поэтому её делает сам шлюз.
-
-Транзакция ровно та же, что у MTProto `payments.sendStarsForm`: каталог подарка,
-форма оплаты, списание Stars, права на collectible и сервисное сообщение
-получателю. Отсюда и коды ошибок:
-
-| Ситуация | Ошибка |
-|---|---|
-| подарка нет в каталоге, он распродан, исчерпан, ещё не вышел, аукционный или support-only | `GIFT_NOT_AVAILABLE` |
-| апгрейд не настроен или supply исчерпан | `GIFT_UPGRADE_UNAVAILABLE` |
-| подарок только для Premium, а у бота нет Premium | `PREMIUM_ACCOUNT_REQUIRED` |
-| не хватает Stars | `BALANCE_TOO_LOW` |
-| получатель заморожен | `USER_PRIVACY_RESTRICTED` |
-| тот же `request_id` с другим запросом | `IDEMPOTENCY_KEY_INVALID` |
-| каталог или журнал недоступны | `STAR_GIFT_UNAVAILABLE` (HTTP 500) |
-
-Доступность подарка проверяется дважды: здесь по каталогу и ещё раз под
-блокировкой в транзакции покупки, поэтому два бота, одновременно купившие
-последний limited-подарок, не создадут отрицательный остаток.
-
-Идемпотентность — то же расширение, что у `giftPremiumSubscription`: передавайте
-HTTP-заголовок `Idempotency-Key` (или локальное поле `request_id`), charset
-`[A-Za-z0-9]` плюс `-`, `_`, `.`, `:`, до 128 символов. Повтор с тем же запросом
-возвращает `true` и **не списывает Stars второй раз**; повтор с другим
-получателем, подарком, флагом апгрейда или текстом — `IDEMPOTENCY_KEY_INVALID`.
-Без ключа каждый ретрай покупает подарок заново.
-
-Требуемый Premium проверяется по реальному статусу бота, а не подставляется:
-бот не может купить Premium-only подарок, даже если это очень хочется. Официальный
-способ выдать Premium пользователю — `giftPremiumSubscription`.
 
 ### `giftPremiumSubscription`
 
@@ -724,12 +659,13 @@ Message entities (для `entities` / `caption_entities`, а также entity
 Все остальные официальные методы возвращают HTTP `404 METHOD_NOT_FOUND`. Чаще
 всего до них доходят:
 
-- правка: `editMessageCaption`, `editMessageMedia`,
-  `editMessageReplyMarkup`, `editMessageLiveLocation`,
-  `stopMessageLiveLocation`, `stopPoll`;
+- правка: `editMessageMedia`, `editMessageLiveLocation`,
+  `stopMessageLiveLocation`, `stopPoll`, а также `inline_message_id` для
+  `editMessageCaption` / `editMessageReplyMarkup`;
 - медиагруппы и остальной `send*`-набор: `sendMediaGroup`, `sendPoll`,
-  `sendDice`, `sendGame`, `sendChatAction`;
-- платежи: `createInvoiceLink`, `getStarTransactions`, `getMyStarBalance`;
+  `sendDice`, `sendGame`;
+- платежи: `createInvoiceLink`, `sendInvoice`, `answerPreCheckoutQuery`,
+  `answerShippingQuery`, `getStarTransactions`, `refundStarPayment`;
 - администрирование чатов: `banChatMember`, `unbanChatMember`,
   `restrictChatMember`, `promoteChatMember`, `setChatPermissions`,
   `setChatPhoto`, `deleteChatPhoto`, `pinChatMessage`, `unpinChatMessage`,

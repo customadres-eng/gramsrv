@@ -6,24 +6,24 @@ import (
 	"telesrv/internal/domain"
 )
 
-// StarGiftStore 持久化礼物目录、不可变版本和 peer 收到的礼物实例。
+// StarGiftStore persists the gift catalog, immutable revisions, and gift instances received by a peer.
 type StarGiftStore interface {
-	// Catalog 返回启用的当前目录快照，按 sort_order/gift_id 排序。
+	// Catalog returns the enabled current catalog snapshot, sorted by sort_order/gift_id.
 	Catalog(ctx context.Context) ([]domain.StarGift, error)
 	// CatalogAll includes disabled gifts for admin import duplicate detection.
 	CatalogAll(ctx context.Context) ([]domain.StarGift, error)
-	// CatalogGift 只返回当前启用版本，供新购买校验。
+	// CatalogGift returns only the currently enabled revision, for validating new purchases.
 	CatalogGift(ctx context.Context, giftID int64) (domain.StarGift, bool, error)
-	// CatalogRevision 返回不可变历史版本，供已领取礼物投影。
+	// CatalogRevision returns an immutable historical revision, for projecting already-received gifts.
 	CatalogRevision(ctx context.Context, revisionID int64) (domain.StarGift, bool, error)
-	// CreateCatalogRevision 创建新礼物或为既有礼物创建新版本，并原子切换当前版本。
+	// CreateCatalogRevision creates a new gift or a new revision of an existing gift and atomically switches the current revision.
 	CreateCatalogRevision(ctx context.Context, write domain.StarGiftCatalogWrite) (domain.StarGiftCatalogEntry, error)
 	// CreateCatalogBundle atomically switches the catalog revision and optional complete
 	// collectible revision. It is the only write path used by official full imports.
 	CreateCatalogBundle(ctx context.Context, write domain.StarGiftCatalogBundleWrite) (domain.StarGiftCatalogBundleResult, error)
 	SetCatalogEnabled(ctx context.Context, giftID int64, enabled bool) (bool, error)
 	SetCatalogSortOrder(ctx context.Context, giftID int64, sortOrder int) (bool, error)
-	// AnimationJSON 返回当前版本的规范化 Lottie JSON，供管理后台安全预览。
+	// AnimationJSON returns the current revision's normalized Lottie JSON, for safe preview in the admin panel.
 	AnimationJSON(ctx context.Context, giftID int64) ([]byte, bool, error)
 	// PublishCollectibleRevision validates and atomically publishes a new immutable attribute pool.
 	PublishCollectibleRevision(ctx context.Context, write domain.StarGiftCollectibleWrite) (domain.StarGiftCollectibleRevision, error)
@@ -41,12 +41,12 @@ type StarGiftStore interface {
 	// stable order. Exported/burned/transferred gifts are deliberately excluded.
 	ListUniqueByOwner(ctx context.Context, owner domain.Peer, limit int) ([]domain.UniqueStarGift, error)
 
-	// Create 写一条收到的礼物实例，返回行 id；频道礼物未显式给 saved_id 时以该行 id 作为 saved_id。
+	// Create writes one received gift instance and returns the row id; when a channel gift is not given an explicit saved_id, the row id is used as saved_id.
 	Create(ctx context.Context, gift domain.SavedStarGift) (int64, error)
-	// ListByOwner 按 id DESC keyset 分页返回某 owner 未转换的礼物；excludeUnsaved 时只返展示在资料的。
+	// ListByOwner returns an owner's unconverted gifts paginated by id DESC keyset; with excludeUnsaved it returns only those shown on the profile.
 	ListByOwner(ctx context.Context, owner domain.Peer, excludeUnsaved bool, offset string, limit int) (domain.SavedStarGiftPage, error)
 	ListByOwnerFiltered(ctx context.Context, filter domain.SavedStarGiftFilter) (domain.SavedStarGiftPage, error)
-	// GetByRef 按协议引用取礼物实例：用户用 msg_id，频道用 saved_id。
+	// GetByRef fetches a gift instance by protocol reference: users use msg_id, channels use saved_id.
 	GetByRef(ctx context.Context, ref domain.SavedStarGiftRef) (domain.SavedStarGift, bool, error)
 	// ResolveUserMessageRef resolves only an explicit viewer-local service-message
 	// alias. The returned ref retains the saved gift's authoritative user/channel
@@ -55,12 +55,13 @@ type StarGiftStore interface {
 	// ResolveSavedIDs resolves an ordered batch of protocol references without
 	// per-gift round trips. Every ref must belong to owner and resolve to a live gift.
 	ResolveSavedIDs(ctx context.Context, owner domain.Peer, refs []domain.SavedStarGiftRef) ([]int64, error)
-	// CountByOwner 返回某 owner 展示在资料的礼物数（非转换、非隐藏），供 full.stargifts_count。
+	// CountByOwner returns the number of an owner's gifts shown on the profile (not converted, not hidden), for full.stargifts_count.
 	CountByOwner(ctx context.Context, owner domain.Peer) (int, error)
-	// SetUnsaved 切换礼物在资料的展示（saveStarGift）；返回是否命中一行。
+	// SetUnsaved toggles a gift's display on the profile (saveStarGift); returns whether a row matched.
 	SetUnsaved(ctx context.Context, ref domain.SavedStarGiftRef, unsaved bool) (bool, error)
-	// MarkConverted 幂等地把礼物标记为已转换（convertStarGift），返回该行供调用方据 ConvertStars
-	// 入账；已转换返回 domain.ErrStarGiftAlreadyConverted，不存在返回 domain.ErrStarGiftNotFound。
+	// MarkConverted idempotently marks a gift as converted (convertStarGift) and returns the row
+	// so the caller can credit Stars per ConvertStars; already-converted returns
+	// domain.ErrStarGiftAlreadyConverted, and absent returns domain.ErrStarGiftNotFound.
 	MarkConverted(ctx context.Context, ref domain.SavedStarGiftRef) (domain.SavedStarGift, error)
 
 	ListCollections(ctx context.Context, owner domain.Peer) ([]domain.StarGiftCollection, error)
@@ -84,12 +85,9 @@ type StarGiftUpgradeStore interface {
 // balances and service-message updates. Implementations must serialize on the saved/unique
 // aggregate and return exact replays for command-key/random-id retries.
 type StarGiftLifecycleStore interface {
+	SettledStarGiftPurchase(ctx context.Context, req domain.StarGiftPurchaseRequest) (domain.StarGiftPurchaseResult, bool, error)
 	IssueStarGiftPurchaseForm(ctx context.Context, form domain.StarGiftPurchaseForm) (domain.StarGiftPurchaseForm, error)
 	ValidateStarGiftPurchaseForm(ctx context.Context, req domain.StarGiftPurchaseRequest) error
-	// SettledStarGiftPurchase 读取某个 command_key 已结算的礼物购买。它刻意不放
-	// form_id 进比对范围：Bot API 的重试会签发一张全新的支付表单，付款命令表才是
-	// 唯一稳定的锚点。请求指纹不一致时返回 domain.ErrStarGiftIdempotencyConflict。
-	SettledStarGiftPurchase(ctx context.Context, req domain.StarGiftPurchaseRequest) (domain.StarGiftPurchaseResult, bool, error)
 	PurchaseStarGift(ctx context.Context, req domain.StarGiftPurchaseRequest) (domain.StarGiftPurchaseResult, error)
 	ConvertStarGift(ctx context.Context, req domain.StarGiftConvertRequest) (domain.StarGiftConvertResult, error)
 	ListResaleStarGifts(ctx context.Context, filter domain.StarGiftResaleFilter) (domain.StarGiftResalePage, error)
@@ -99,6 +97,11 @@ type StarGiftLifecycleStore interface {
 	PurchaseResaleStarGift(ctx context.Context, req domain.StarGiftResalePurchaseRequest) (domain.StarGiftTransferResult, error)
 	SendStarGiftOffer(ctx context.Context, req domain.StarGiftOfferRequest) (domain.StarGiftOfferResult, error)
 	ResolveStarGiftOffer(ctx context.Context, req domain.StarGiftResolveOfferRequest) (domain.StarGiftOfferResult, error)
+	// SendStarGiftOnchainOffer announces an on-chain marketplace offer as a
+	// messageActionStarGiftOnchainOffer service message (no Stars escrow) so the
+	// client learns its message id; ResolveStarGiftOnchainOffer resolves it by id.
+	SendStarGiftOnchainOffer(ctx context.Context, req domain.StarGiftOfferRequest) (domain.StarGiftOfferResult, error)
+	ResolveStarGiftOnchainOffer(ctx context.Context, req domain.StarGiftResolveOfferRequest) (domain.StarGiftOfferResult, error)
 	ListCraftStarGifts(ctx context.Context, userID, giftID int64, offset string, limit int) (domain.SavedStarGiftPage, error)
 	CraftStarGift(ctx context.Context, req domain.StarGiftCraftRequest) (domain.StarGiftCraftResult, error)
 	StarGiftAuctionState(ctx context.Context, userID int64, giftID int64, slug string, now int) (domain.StarGiftAuction, error)
@@ -111,12 +114,25 @@ type StarGiftLifecycleStore interface {
 	SetStarGiftNotifications(ctx context.Context, userID, channelID int64, enabled bool) error
 	StarGiftNotificationsEnabled(ctx context.Context, userID, channelID int64) (bool, error)
 	RecordStarGiftWithdrawal(ctx context.Context, req domain.StarGiftWithdrawalRequest, provider, providerRequestID, url string, expiresAt int) (domain.StarGiftWithdrawal, error)
+	// DeleteStarGift implements payments.deleteStarGift: it moves the saved
+	// gift into the deleted lifecycle state and drops it from every collection.
+	// Refused: an upgraded collectible, a limited-edition or auction gift, and
+	// a gift that still carries Stars (conversion value or prepaid upgrade).
+	DeleteStarGift(ctx context.Context, req domain.StarGiftDeleteRequest) (domain.StarGiftDeleteResult, error)
 	ResolveStarGiftWithdrawal(ctx context.Context, providerRequestID string) (domain.StarGiftWithdrawal, bool, error)
 	CompleteStarGiftWithdrawal(ctx context.Context, providerRequestID string, date int) (domain.StarGiftWithdrawal, error)
 	IssueChannelRevenueWithdrawal(ctx context.Context, req domain.ChannelRevenueWithdrawalRequest) (domain.ChannelRevenueWithdrawal, error)
 	ResolveChannelRevenueWithdrawal(ctx context.Context, tokenDigest []byte) (domain.ChannelRevenueWithdrawal, bool, error)
 	CompleteChannelRevenueWithdrawal(ctx context.Context, tokenDigest []byte, date int) (domain.ChannelRevenueWithdrawal, error)
+	// WithdrawChannelRevenueToWallet debits the channel's revenue and credits
+	// the creator in one transaction, with no pending claim command
+	// (payments.withdrawStarsRevenueToWallet).
+	WithdrawChannelRevenueToWallet(ctx context.Context, req domain.ChannelRevenueWalletWithdrawalRequest) (domain.ChannelRevenueWithdrawal, error)
 	TonBalance(ctx context.Context, userID int64) (int64, error)
+	// CreditWalletTon credits a user's internal TON wallet from a settled
+	// external top-up (on-ramp gateway); returns the new balance. It is
+	// idempotent on commandKey.
+	CreditWalletTon(ctx context.Context, userID, amountNanoton int64, commandKey string, date int) (int64, error)
 	TonTransactions(ctx context.Context, userID int64, query domain.StarsTransactionQuery) (domain.TonTransactionPage, error)
 	ChannelStarsBalance(ctx context.Context, channelID int64) (int64, error)
 	ChannelStarsOverallRevenue(ctx context.Context, channelID int64) (int64, error)

@@ -2,6 +2,7 @@ package stargifts
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -13,8 +14,8 @@ func TestLocalWithdrawalProviderIsInternalAndBounded(t *testing.T) {
 			t.Fatalf("invalid withdrawal base URL %q accepted", invalid)
 		}
 	}
-	if _, err := NewLocalWithdrawalProvider("http://example.test"); err == nil {
-		t.Fatal("plaintext public withdrawal bearer URL accepted")
+	if _, err := NewLocalWithdrawalProvider("http://example.test"); !errors.Is(err, ErrLocalWithdrawalInsecureBaseURL) {
+		t.Fatalf("plaintext public withdrawal bearer URL err=%v, want ErrLocalWithdrawalInsecureBaseURL", err)
 	}
 	if _, err := NewLocalWithdrawalProvider("http://127.0.0.1:2401"); err != nil {
 		t.Fatalf("loopback development withdrawal URL rejected: %v", err)
@@ -44,5 +45,15 @@ func TestLocalWithdrawalProviderIsInternalAndBounded(t *testing.T) {
 	if len(revenue.RequestID) != 43 || revenue.RequestID == result.RequestID ||
 		revenue.URL != "https://example.test/base/revenue-withdrawal/"+revenue.RequestID {
 		t.Fatalf("local revenue withdrawal result = %+v", revenue)
+	}
+}
+
+func TestCustomFragmentWithdrawalProviderName(t *testing.T) {
+	provider, err := NewCustomFragmentWithdrawalProvider("https://example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if provider.Name() != "customfragment-ton-mainnet" {
+		t.Fatalf("provider name = %q", provider.Name())
 	}
 }

@@ -4,22 +4,39 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"telesrv/internal/domain"
+	"telesrv/internal/startinggrant"
 	"telesrv/internal/store/postgres/sqlcgen"
 )
 
-// StarsStore 用 PostgreSQL 实现 store.StarsStore（Stars 本地账本）。
-// 借记/贷记/授予各自在单事务内完成：余额与流水永不漂移。
+// StarsStore implements store.StarsStore with PostgreSQL (the local Stars ledger).
+// Debit/credit/grant each complete in a single transaction: the balance and the ledger never drift.
 type StarsStore struct {
-	db sqlcgen.DBTX
+	db                sqlcgen.DBTX
+	startingGrantLock *startinggrant.Lock
 }
 
-// NewStarsStore 基于 pgx 连接池（或事务）创建 StarsStore。
-func NewStarsStore(db sqlcgen.DBTX) *StarsStore {
-	return &StarsStore{db: db}
+// StarsStoreOption configures StarsStore.
+type StarsStoreOption func(*StarsStore)
+
+// WithStarsStartingGrantLock supplies the per-address lock (pepper + rolling
+// budget) for the one-time starting grant. A nil or disabled lock imposes no
+// restriction (used by narrow tests).
+func WithStarsStartingGrantLock(lock *startinggrant.Lock) StarsStoreOption {
+	return func(s *StarsStore) { s.startingGrantLock = lock }
+}
+
+// NewStarsStore creates a StarsStore on top of a pgx pool (or transaction).
+func NewStarsStore(db sqlcgen.DBTX, opts ...StarsStoreOption) *StarsStore {
+	s := &StarsStore{db: db}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 func (s *StarsStore) GetBalance(ctx context.Context, userID int64) (domain.StarsBalance, error) {
@@ -43,36 +60,54 @@ func (s *StarsStore) EnsureGrant(ctx context.Context, userID, amount int64, date
 		return domain.StarsBalance{}, false, nil
 	}
 	if amount <= 0 {
-		// 授予额为 0 时只确保有一行且 granted=true（幂等关闭授予）。
+		// A zero grant amount only ensures a row exists with granted=true (idempotently disables the grant).
 		bal, err := s.GetBalance(ctx, userID)
 		return bal, false, err
 	}
 	out := domain.StarsBalance{UserID: userID}
 	applied := false
 	err := withTx(ctx, s.db, "ensure stars grant", func(tx pgx.Tx) error {
+		// Claim before locking any balance row (same order as the paid-reaction
+		// path) so the two grant paths can never deadlock.
+		allowed, err := startingGrantAllowedTx(ctx, tx, startinggrant.KindStars, userID, s.startingGrantLock)
+		if err != nil {
+			return err
+		}
 		var balance int64
 		var granted bool
-		err := tx.QueryRow(ctx, `SELECT balance, granted FROM stars_balances WHERE user_id = $1 FOR UPDATE`, userID).
+		selErr := tx.QueryRow(ctx, `SELECT balance, granted FROM stars_balances WHERE user_id = $1 FOR UPDATE`, userID).
 			Scan(&balance, &granted)
-		switch {
-		case errors.Is(err, pgx.ErrNoRows):
-			if _, err := tx.Exec(ctx, `INSERT INTO stars_balances (user_id, balance, granted, updated_at) VALUES ($1, $2, true, now())`,
-				userID, amount); err != nil {
-				return fmt.Errorf("insert stars balance grant: %w", err)
-			}
-			out.Balance, out.Granted, applied = amount, true, true
-		case err != nil:
-			return fmt.Errorf("select stars balance for grant: %w", err)
-		case granted:
+		if selErr != nil && !errors.Is(selErr, pgx.ErrNoRows) {
+			return fmt.Errorf("select stars balance for grant: %w", selErr)
+		}
+		if selErr == nil && granted {
 			out.Balance, out.Granted = balance, true
 			return nil
+		}
+		// One-time per signup IP: a second account from the same address is
+		// marked granted without credit and without a ledger row.
+		credited := int64(0)
+		if allowed {
+			credited = amount
+		}
+		switch {
+		case errors.Is(selErr, pgx.ErrNoRows):
+			if _, err := tx.Exec(ctx, `INSERT INTO stars_balances (user_id, balance, granted, updated_at) VALUES ($1, $2, true, now())`,
+				userID, credited); err != nil {
+				return fmt.Errorf("insert stars balance grant: %w", err)
+			}
+			out.Balance, out.Granted = credited, true
 		default:
 			if err := tx.QueryRow(ctx, `UPDATE stars_balances SET balance = balance + $2, granted = true, updated_at = now() WHERE user_id = $1 RETURNING balance`,
-				userID, amount).Scan(&out.Balance); err != nil {
+				userID, credited).Scan(&out.Balance); err != nil {
 				return fmt.Errorf("update stars balance grant: %w", err)
 			}
-			out.Granted, applied = true, true
+			out.Granted = true
 		}
+		if !allowed {
+			return nil
+		}
+		applied = true
 		return insertStarsTxn(ctx, tx, userID, amount, domain.StarsReasonGrant, domain.Peer{}, date, "", "")
 	})
 	if err != nil {
@@ -144,7 +179,7 @@ func (s *StarsStore) ListTransactions(ctx context.Context, userID int64, query d
 	}
 	page := domain.StarsTransactionPage{Balance: bal.Balance}
 
-	// keyset：方向过滤先于 LIMIT，多取一条以探测同一视图是否还有下一页。
+	// keyset: the direction filter precedes LIMIT, and one extra row is fetched to probe whether the same view has a next page.
 	where, order, args := starsTransactionQueryParts("user_id", "amount", userID, query)
 	rows, err := s.db.Query(ctx, `
 SELECT id, peer_type, peer_id, amount, reason, title, description, date,
@@ -188,7 +223,45 @@ LIMIT $2`, args...)
 	return page, nil
 }
 
-// CountCreditAllUsers 统计批量贷记的候选账号数（真实用户：is_bot=false 且非系统账号）。
+// chargePaidMessageStarsTx debits a private paid message from the sender and
+// credits the recipient the same 85% share as channel paid messages, inside the
+// caller's send transaction, with a paid_message ledger row on each side.
+func chargePaidMessageStarsTx(ctx context.Context, tx pgx.Tx, senderUserID, recipientUserID, amount int64) (domain.PaidStarsCharge, error) {
+	if senderUserID == 0 || recipientUserID == 0 || senderUserID == recipientUserID || amount <= 0 {
+		return domain.PaidStarsCharge{}, domain.ErrStarsInvalidAmount
+	}
+	date := int(time.Now().Unix())
+	var balance int64
+	err := tx.QueryRow(ctx, `SELECT balance FROM stars_balances WHERE user_id = $1 FOR UPDATE`, senderUserID).Scan(&balance)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && balance < amount) {
+		return domain.PaidStarsCharge{}, domain.ErrStarsInsufficient
+	}
+	if err != nil {
+		return domain.PaidStarsCharge{}, fmt.Errorf("select stars balance for paid message: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE stars_balances SET balance = balance - $2, updated_at = now() WHERE user_id = $1`, senderUserID, amount); err != nil {
+		return domain.PaidStarsCharge{}, fmt.Errorf("debit stars balance for paid message: %w", err)
+	}
+	if err := insertStarsTxn(ctx, tx, senderUserID, -amount, domain.StarsReasonPaidMessage, domain.Peer{Type: domain.PeerTypeUser, ID: recipientUserID}, date, "Paid message", ""); err != nil {
+		return domain.PaidStarsCharge{}, err
+	}
+	credited := amount * paidMessageChannelCommissionPermille / 1000
+	var recipientBalance int64
+	if err := tx.QueryRow(ctx, `
+INSERT INTO stars_balances (user_id, balance, updated_at) VALUES ($1, $2, now())
+ON CONFLICT (user_id) DO UPDATE SET balance = stars_balances.balance + EXCLUDED.balance, updated_at = now()
+RETURNING balance`, recipientUserID, credited).Scan(&recipientBalance); err != nil {
+		return domain.PaidStarsCharge{}, fmt.Errorf("credit stars balance for paid message: %w", err)
+	}
+	if credited > 0 {
+		if err := insertStarsTxn(ctx, tx, recipientUserID, credited, domain.StarsReasonPaidMessage, domain.Peer{Type: domain.PeerTypeUser, ID: senderUserID}, date, "Paid message", ""); err != nil {
+			return domain.PaidStarsCharge{}, err
+		}
+	}
+	return domain.PaidStarsCharge{Amount: amount, SenderBalance: balance - amount, RecipientBalance: recipientBalance}, nil
+}
+
+// CountCreditAllUsers counts the candidate accounts for a bulk credit (real users: is_bot=false and not a system account).
 func (s *StarsStore) CountCreditAllUsers(ctx context.Context) (int64, error) {
 	var count int64
 	err := s.db.QueryRow(ctx, `
@@ -201,10 +274,11 @@ WHERE is_bot = false AND id <> ALL($1::bigint[])`, domain.SystemUserIDs()).Scan(
 	return count, nil
 }
 
-// CreditAll 在单个事务内给所有真实用户批量贷记 amount（admin 的「发给所有人」）。
-// 每个受影响账号：新行建行 balance=amount、旧行余额累加，都置 granted=true——批量贷记
-// 本身就是一次授予，置 granted 避免惰性首读起始授予再叠加一份。随后每人写一条流水，
-// 余额与流水在同一个事务内原子完成。
+// CreditAll bulk-credits amount to all real users in a single transaction (the admin's "send to everyone").
+// For each affected account: a new row is inserted with balance=amount, an existing row's balance is
+// accumulated, both setting granted=true -- the bulk credit is itself a grant, and setting granted
+// avoids the lazy first-read starting grant stacking another one on top. Each user then gets a ledger
+// row; the balance and the ledger complete atomically in the same transaction.
 func (s *StarsStore) CreditAll(ctx context.Context, amount int64, reason domain.StarsTransactionReason, date int, title, desc string) (int64, error) {
 	if amount <= 0 {
 		return 0, domain.ErrStarsInvalidAmount
@@ -263,7 +337,7 @@ func starsTransactionQueryParts(ownerColumn, amountColumn string, ownerID int64,
 	return where, order, args
 }
 
-// insertStarsTxn 在事务内写一条流水（amount 带符号）。
+// insertStarsTxn writes one ledger row inside a transaction (amount is signed).
 func insertStarsTxn(ctx context.Context, tx pgx.Tx, userID, amount int64, reason domain.StarsTransactionReason, peer domain.Peer, date int, title, desc string) error {
 	if _, err := tx.Exec(ctx, `
 INSERT INTO stars_transactions (user_id, peer_type, peer_id, amount, reason, title, description, date)

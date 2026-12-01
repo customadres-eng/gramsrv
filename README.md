@@ -9,10 +9,39 @@ Telegram-like interface.
 
 [Website](https://telesrv.net) · [OwpenGram client](https://owpengram.org/) · [Discussion group](https://t.me/telesrv_chat) · [Channel](https://t.me/telesrv) · [中文 README](README.zh-CN.md)
 
+## telesrv-flutter: our own client
+
+**From our server to our own client.**
+
+We are reimplementing the client with Flutter. Chat lists, conversations,
+messages, media, and group information are already part of a running product.
+
+![The running telesrv-flutter Windows client with folders, chats, messages, and group information](docs/assets/telesrv-flutter-windows.webp)
+
+Actual Windows application. **telesrv-flutter downloads are not yet available.**
+
+- **Our own chat organization:** folders, archived chats, unread markers, and
+  conversation search.
+- **Our own messaging experience:** message bubbles, quoted replies, pinned
+  messages, and media.
+- **Our own desktop workspace:** chats, messages, and group information side by
+  side, with layouts, themes, and window interactions we can continue to develop.
+
+Flutter powers the product interface. Our maintained TDLib fork handles
+protocol and local state, with telesrv providing the server. We can build the
+client and evolve it alongside the server to tailor an IM product to your needs.
+
+[Client showcase](https://telesrv.net/#flutter) · [Discuss client and IM customization](https://t.me/telesrv_net)
+
+<details>
+<summary>Telegram Desktop and Android compatibility screenshots</summary>
+
 <p align="center">
   <img src="docs/assets/gramsrv-telegram-desktop.png" width="68%" alt="gramsrv running with Telegram Desktop">
   <img src="docs/assets/gramsrv-android.png" width="23%" alt="gramsrv running on Android">
 </p>
+
+</details>
 
 ## Quick start with Docker
 
@@ -43,7 +72,8 @@ deployment.
 - Accounts, database state, media, Redis state, and the RSA identity use Docker
   named volumes and survive container recreation and normal Compose shutdown.
 - Run without `-Build` to use the published images; `-Build` is only for local
-  source changes.
+  source changes. Restart a locally built stack with `-NoPull` (`--no-pull` for
+  `start-docker.sh`) so published images never replace it.
 
 If Windows blocks PowerShell scripts, allow them only for the current window
 and retry:
@@ -63,6 +93,10 @@ host's LAN address:
   -PublicWebBaseURL http://192.168.1.20:2401 `
   -AllowInsecureDevelopmentAuth
 ```
+
+On a plain-HTTP LAN address the server logs a warning and disables Star gift
+withdrawal links, which are bearer URLs and need HTTPS outside loopback;
+everything else works. Use an HTTPS public base URL when you need withdrawals.
 
 Stock Telegram clients require an endpoint and RSA-key patch. Use a compatible
 client from the [project website](https://telesrv.net). On `main`, the monolith
@@ -182,7 +216,8 @@ delivery remains durable through Egress.
 Telegram Desktop is the primary compatibility target. Android, iOS, and Web
 client paths are also actively covered. Some advanced features remain
 compatibility-first or experimental, but the implementation is open in this
-repository.
+repository. Deliberate differences from official Telegram are listed in
+[docs/telegram-differences.md](docs/telegram-differences.md).
 
 ## Clients
 
@@ -193,7 +228,9 @@ or build your own patched client.
 
 [OwpenGram](https://owpengram.org/) is a multi-server Telegram-style client
 with built-in support for `gramsrv`, private deployments, community nodes, and
-the official network from one client experience.
+the official network from one client experience. It can add a server from just
+`host:port`: the MTProto port serves `/owpengram/server-info` with the public
+RSA key, the DC and the Server identity set in the Admin panel.
 
 ## Build it with us
 

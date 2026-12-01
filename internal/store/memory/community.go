@@ -933,6 +933,9 @@ func (s *CommunityStore) EditCommunityDefaultBannedRights(_ context.Context, use
 	})
 }
 func (s *CommunityStore) SetCommunityPhoto(_ context.Context, user, id int64, photo *domain.Photo, date int) (domain.CommunityView, bool, error) {
+	if photo != nil && (photo.ID == 0 || photo.DCID <= 0) {
+		return domain.CommunityView{}, false, domain.ErrPhotoInvalid
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.editViewLocked(user, id, domain.CommunityMember.CanChangeInfo, func(c *domain.Community) bool {
@@ -941,6 +944,9 @@ func (s *CommunityStore) SetCommunityPhoto(_ context.Context, user, id int64, ph
 		if photo != nil {
 			pid, dc = photo.ID, photo.DCID
 			stripped = domain.StrippedFromSizes(photo.Sizes)
+		}
+		if stripped == nil {
+			stripped = []byte{}
 		}
 		if c.PhotoID == pid && c.PhotoDCID == dc && string(c.PhotoStripped) == string(stripped) {
 			return false

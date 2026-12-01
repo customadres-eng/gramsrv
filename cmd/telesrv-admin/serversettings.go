@@ -19,6 +19,7 @@ import (
 	"telesrv/internal/admin"
 	"telesrv/internal/domain"
 	"telesrv/internal/identity"
+	"telesrv/internal/procctl"
 )
 
 // serverManage gates the whole Server Settings surface -- see
@@ -95,10 +96,32 @@ func (s *server) handleServerIdentityAPI(w http.ResponseWriter, r *http.Request)
 }
 
 // handleServerIconAPI serves the icon's raw bytes for the panel's own
-// preview. There is no public server-icon route in telesrv -- the icon is
-// purely a panel concept (unlike owpengram's /owpengram/server-info), so the
-// bytes never leave the admin session.
+// preview. The same icon is also public: the server publishes it next to the
+// RSA key on the MTProto port at /owpengram/server-icon (internal/serverinfo),
+// so nothing uploaded here may be private.
 func (s *server) handleServerIconAPI(w http.ResponseWriter, r *http.Request) {
+	data, ext, ok := s.identity.Icon()
+	if !ok {
+		writeAPIError(w, http.StatusNotFound, "no icon configured")
+		return
+	}
+	contentType := map[string]string{
+		".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+		".webp": "image/webp", ".gif": "image/gif",
+	}[ext]
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(data)
+}
+
+// handlePublicServerIconAPI serves the brand mark to the unauthenticated login
+// screen. See the route comment in server.go for why this one is public and
+// what it is allowed to disclose. It shares the Content-Type table with the
+// gated variant so the login page gets the same bytes either way.
+func (s *server) handlePublicServerIconAPI(w http.ResponseWriter, _ *http.Request) {
 	data, ext, ok := s.identity.Icon()
 	if !ok {
 		writeAPIError(w, http.StatusNotFound, "no icon configured")
@@ -309,6 +332,11 @@ func (s *server) handleServerEnvAPI(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	// A missing/ungrouped .env.example yields a nil slice; the panel expects a
+	// JSON array, so never serialize it as null.
+	if groups == nil {
+		groups = []procctl.EnvGroup{}
 	}
 	writeJSON(w, http.StatusOK, groups)
 }

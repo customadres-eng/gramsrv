@@ -1,6 +1,10 @@
+import { withBase } from "./lib/base";
 import type {
   AccountDetail,
   AccountListResponse,
+  DonationChainsResponse,
+  DonationDepositListResponse,
+  DonationWalletStatus,
   AccountRatingDetail,
   AccountRatingListResponse,
   AdminConsoleUserList,
@@ -27,6 +31,9 @@ import type {
   CollectibleUsernameListResponse,
   CollectiblePhoneListResponse,
   CollectiblePhoneDetail,
+  NameAuctionBidListResponse,
+  NameAuctionListResponse,
+  NameAuctionRow,
   CommandResult,
   DashboardResponse,
   GroupMessageDetail,
@@ -36,20 +43,31 @@ import type {
   ModerationCaseDetail,
   ModerationCaseRow,
   ModerationReport,
+  NftGiftWalletPayload,
   OfficialStarGiftListResponse,
+  ItemPricesResponse,
   PremiumPlansResponse,
   StarGiftAuctionListResponse,
   StarGiftCollectiblePreview,
   StarGiftListResponse,
   StickerSetListResponse,
+  StorageObjectsResponse,
+  StorageOrphanReport,
   StorageStatsResponse,
+  StatsResponse,
+  GiftAttributesResponse,
   StarsLedgerResponse,
   StarsTopListResponse,
   SharedDeviceGroupListResponse,
   UniqueStarGiftListResponse,
   VerificationApplicationDetail,
   VerificationApplicationListResponse,
-  VerificationCountsResponse
+  VerificationCountsResponse,
+  LiveChatListResponse,
+  LivePeerNames,
+  PaymentIntentsResponse,
+  PaymentProvidersResponse,
+  PaymentReconcileResponse
 } from "./types";
 
 export class APIError extends Error {
@@ -134,7 +152,7 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
       headers[csrfHeaderName] = token;
     }
   }
-  const response = await fetch(url, {
+  const response = await fetch(withBase(url), {
     credentials: "same-origin",
     ...init,
     headers
@@ -184,6 +202,18 @@ export const api = {
     request<CollectiblePhoneListResponse>(`/api/collectible-phones?${params.toString()}`),
   collectiblePhone: (id: string) =>
     request<CollectiblePhoneDetail>(`/api/collectible-phones/${encodeURIComponent(id)}`),
+  nameAuctions: (params?: URLSearchParams) => {
+    const query = params && params.toString() ? `?${params.toString()}` : "";
+    return request<NameAuctionListResponse>(`/api/name-auctions${query}`);
+  },
+  nameAuctionBids: (id: number) =>
+    request<NameAuctionBidListResponse>(`/api/name-auctions/${id}/bids`),
+  openNameAuction: (payload: Record<string, unknown>) =>
+    request<{ auction: NameAuctionRow }>("/api/name-auctions/open", { method: "POST", body: JSON.stringify(payload) }),
+  bidNameAuction: (payload: Record<string, unknown>) =>
+    request<{ auction: NameAuctionRow }>("/api/name-auctions/bid", { method: "POST", body: JSON.stringify(payload) }),
+  settleNameAuction: (payload: Record<string, unknown>) =>
+    request<{ auction: NameAuctionRow }>("/api/name-auctions/settle", { method: "POST", body: JSON.stringify(payload) }),
   nftGifts: (params: URLSearchParams) =>
     request<UniqueStarGiftListResponse>(`/api/nft-gifts?${params.toString()}`),
   accountRatings: (params: URLSearchParams) =>
@@ -196,7 +226,27 @@ export const api = {
   starsLedger: (userID: string, params: URLSearchParams) =>
     request<StarsLedgerResponse>(`/api/stars/ledger/${encodeURIComponent(userID)}?${params.toString()}`),
   dashboard: () => request<DashboardResponse>("/api/dashboard"),
+  donationWalletStatus: () => request<DonationWalletStatus>("/api/donations/wallet"),
+  donationChains: () => request<DonationChainsResponse>("/api/donations/chains"),
+  donationDeposits: (params: URLSearchParams) => request<DonationDepositListResponse>(`/api/donations/deposits?${params.toString()}`),
+  itemPrices: () => request<ItemPricesResponse>("/api/item-prices"),
+  paymentProviders: () => request<PaymentProvidersResponse>("/api/payments/providers"),
+  paymentIntents: () => request<PaymentIntentsResponse>("/api/payments/intents"),
+  paymentReconcile: () => request<PaymentReconcileResponse>("/api/payments/reconcile", { method: "POST", body: "{}" }),
+  paymentIntentRetry: (token: string) =>
+    request<{ reset: boolean }>(`/api/payments/intents/${encodeURIComponent(token)}/retry`, { method: "POST", body: "{}" }),
   storageStats: () => request<StorageStatsResponse>("/api/storage/stats"),
+  storageObjects: (params: URLSearchParams) =>
+    request<StorageObjectsResponse>(`/api/storage/objects?${params.toString()}`),
+  storageOrphans: () => request<StorageOrphanReport>("/api/storage/orphans"),
+  purgeStorageOrphans: (payload: Record<string, unknown>) =>
+    request<CommandResult>("/api/actions/purge-storage-orphans", { method: "POST", body: JSON.stringify(payload) }),
+  stats: (days?: number) => {
+    const params = days && days > 0 ? `?days=${days}` : "";
+    return request<StatsResponse>(`/api/stats${params}`);
+  },
+  giftAttributes: (id: string) =>
+    request<GiftAttributesResponse>(`/api/gifts/${encodeURIComponent(id)}/attributes`),
   verificationApplications: (params: URLSearchParams) =>
     request<VerificationApplicationListResponse>(`/api/verification/applications?${params.toString()}`),
   // The application id is an int64 decimal string end to end, so it is never
@@ -222,6 +272,25 @@ export const api = {
   emoji: (params: URLSearchParams) => request<EmojiListResponse>(`/api/emoji?${params.toString()}`),
   emojiAnimation: (documentID: string) => request<Record<string, unknown>>(`/api/emoji/${encodeURIComponent(documentID)}/animation`),
   messages: (params: URLSearchParams) => request<MessageListResponse>(`/api/messages?${params.toString()}`),
+  // The dialog cursor is present when before_peer_id is: a dialog without a
+  // top message has top_message_date 0, so before_date may legitimately be 0.
+  liveChats: (userID: number, beforeDate?: number, beforePeerID?: number) => {
+    const params = new URLSearchParams({ user_id: String(userID) });
+    if (beforePeerID !== undefined && beforePeerID > 0) {
+      params.set("before_date", String(beforeDate ?? 0));
+      params.set("before_peer_id", String(beforePeerID));
+    }
+    return request<LiveChatListResponse>(`/api/live/chats?${params.toString()}`);
+  },
+  livePeers: (users: number[], channels: number[]) => {
+    const params = new URLSearchParams();
+    if (users.length) params.set("users", users.join(","));
+    if (channels.length) params.set("channels", channels.join(","));
+    return request<LivePeerNames>(`/api/live/peers?${params.toString()}`);
+  },
+  mediaURL: (key: string) => withBase(`/api/live/media?key=${encodeURIComponent(key)}`),
+  // Preview route scoped to storage.read, for the storage page's object list.
+  storageMediaURL: (key: string) => withBase(`/api/storage/media?key=${encodeURIComponent(key)}`),
   message: (ownerUserID: number, msgID: number) => {
     const params = new URLSearchParams({ owner_user_id: String(ownerUserID), msg_id: String(msgID) });
     return request<MessageDetail>(`/api/messages/detail?${params.toString()}`);
@@ -252,7 +321,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload)
     }),
-	gifts: () => request<StarGiftListResponse>("/api/gifts"),
+	gifts: (includeDisabled = false) => request<StarGiftListResponse>(includeDisabled ? "/api/gifts?include_disabled=true" : "/api/gifts"),
 	auctions: () => request<StarGiftAuctionListResponse>("/api/auctions"),
 	officialGifts: () => request<OfficialStarGiftListResponse>("/api/official-gifts"),
 	officialGiftAnimation: (id: string) => request<Record<string, unknown>>(`/api/official-gifts/${encodeURIComponent(id)}/animation`),
@@ -263,11 +332,13 @@ export const api = {
 	importGiftPack: (form: FormData) => request<CommandResult>("/api/actions/import-gift-pack", { method: "POST", body: form }),
 	importOfficialGift: (payload: Record<string, unknown>) => request<CommandResult>("/api/actions/import-official-gift", { method: "POST", body: JSON.stringify(payload) }),
 	publishGiftCollectibles: (giftID: string, form: FormData) => request<CommandResult>(`/api/actions/publish-gift-collectibles?gift_id=${encodeURIComponent(giftID)}`, { method: "POST", body: form }),
+	setNftGiftWallet: (payload: NftGiftWalletPayload) =>
+		request<CommandResult>("/api/actions/set-nft-gift-wallet", { method: "POST", body: JSON.stringify(payload) }),
 	gifCatalog: () => request<GifCatalogListResponse>("/api/gif-catalog"),
 	stickerSets: (kind: "stickers" | "emoji") => request<StickerSetListResponse>(`/api/stickers?kind=${encodeURIComponent(kind)}`),
 	stickerSetDocuments: (setID: string) => request<{ document_ids: string[] }>(`/api/stickers/${encodeURIComponent(setID)}/documents`),
-	stickerDocumentAnimationURL: (documentID: string) => `/api/stickers/documents/${encodeURIComponent(documentID)}/animation`,
-	gifCatalogDocumentPreviewURL: (documentID: string) => `/api/gif-catalog/documents/${encodeURIComponent(documentID)}/preview`,
+	stickerDocumentAnimationURL: (documentID: string) => withBase(`/api/stickers/documents/${encodeURIComponent(documentID)}/animation`),
+	gifCatalogDocumentPreviewURL: (documentID: string) => withBase(`/api/gif-catalog/documents/${encodeURIComponent(documentID)}/preview`),
 	createStickerSet: (form: FormData) => request<CommandResult>("/api/actions/create-sticker-set", { method: "POST", body: form }),
 	addStickerToSet: (form: FormData) => request<CommandResult>("/api/actions/add-sticker-to-set", { method: "POST", body: form }),
 	createGifCatalogEntry: (form: FormData) => request<CommandResult>("/api/actions/create-gif-catalog-entry", { method: "POST", body: form }),
@@ -283,10 +354,18 @@ export const api = {
   serverIdentity: () => request<ServerIdentity>("/api/server/identity"),
   serverEnv: () => request<EnvGroup[]>("/api/server/env"),
   serverStatus: () => request<ServerStatus>("/api/server/status"),
-  serverIconURL: (bust = 0) => `/api/server/icon?_=${bust}`,
+  serverIconURL: (bust = 0) => withBase(`/api/server/icon?_=${bust}`),
+  // The login screen renders before a session exists, so it cannot read the
+  // server.manage-gated icon route. This one is public and serves the same
+  // bytes; the page falls back to /logo.png on a 404 (no icon configured).
+  publicServerIconURL: (bust = 0) => withBase(`/api/public/icon?_=${bust}`),
   uploadServerIcon: (form: FormData) => request<CommandResult>("/api/actions/upload-server-icon", { method: "POST", body: form }),
-  action: (path: string, payload: Record<string, unknown>) => request<CommandResult>(path, {
+  // action posts an audited command. A FormData body is sent as multipart -- the
+// browser sets the boundary and request() leaves Content-Type alone for it --
+// which is how the archive and directory uploads post a file alongside the
+// reason and command id.
+action: (path: string, payload: Record<string, unknown> | FormData) => request<CommandResult>(path, {
     method: "POST",
-    body: JSON.stringify(payload)
+    body: payload instanceof FormData ? payload : JSON.stringify(payload)
   })
 };

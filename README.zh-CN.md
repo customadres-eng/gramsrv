@@ -8,10 +8,35 @@
 
 [English README](README.md) · [官网](https://telesrv.net) · [OwpenGram 客户端](https://owpengram.org/) · [讨论群](https://t.me/telesrv_chat) · [频道](https://t.me/telesrv)
 
+## telesrv-flutter：我们自己的客户端
+
+**从服务端，到我们自己的客户端。**
+
+我们正在用 Flutter 重新实现客户端。会话列表、聊天界面、消息与媒体、群资料面板，
+已经落到实际运行的产品中。
+
+![telesrv-flutter Windows 实际运行界面：文件夹导航、会话列表、聊天区域和群资料面板](docs/assets/telesrv-flutter-windows.webp)
+
+Windows 实际运行界面。**telesrv-flutter 暂未开放下载。**
+
+- **自己的会话组织：**文件夹导航、归档、未读标记与会话搜索。
+- **自己的聊天体验：**消息气泡、引用回复、置顶消息与媒体展示。
+- **自己的桌面工作区：**会话、消息与群资料并排呈现，大屏布局、主题与窗口体验可以持续演进。
+
+Flutter 构建产品界面与交互，自有 TDLib fork 承接协议与本地状态，telesrv 提供服务端能力。
+我们有能力从头构建客户端，也有能力与服务端一起演进，围绕业务场景定制整套 IM 产品。
+
+[查看客户端介绍](https://telesrv.net/#flutter) · [咨询客户端与 IM 定制](https://t.me/telesrv_net)
+
+<details>
+<summary>Telegram Desktop 与 Android 兼容客户端截图</summary>
+
 <p align="center">
   <img src="docs/assets/gramsrv-telegram-desktop.png" width="68%" alt="Telegram Desktop 正在连接 gramsrv">
   <img src="docs/assets/gramsrv-android.png" width="23%" alt="Android 客户端正在连接 gramsrv">
 </p>
+
+</details>
 
 ## Docker 一键体验
 
@@ -36,7 +61,8 @@ Set-Location gramsrv
 - 两个分支都提供客户端使用的匹配[公开测试公钥](deploy/docker/assets/test-server-rsa.pub)。
 - 账号、数据库、媒体、Redis 状态和 RSA 身份保存在 Docker named volumes 中，重建容器
   或正常执行 Compose 停止后仍会保留。
-- 不带 `-Build` 会直接使用发布镜像；`-Build` 仅用于验证本地源码修改。
+- 不带 `-Build` 会直接使用发布镜像；`-Build` 仅用于验证本地源码修改。重启本地构建的
+  镜像时加 `-NoPull`（`start-docker.sh` 为 `--no-pull`），避免被发布镜像覆盖。
 
 如果 Windows 提示禁止运行 PowerShell 脚本，只为当前 PowerShell 窗口临时放行后重试：
 
@@ -54,6 +80,9 @@ Set-ExecutionPolicy -Scope Process Bypass
   -PublicWebBaseURL http://192.168.1.20:2401 `
   -AllowInsecureDevelopmentAuth
 ```
+
+局域网明文 HTTP 地址下，服务会记录一条警告并关闭 Star 礼物提现链接（提现 URL 是 bearer
+链接，loopback 之外只允许 HTTPS），其余功能照常可用；需要提现时改用 HTTPS 的 public base URL。
 
 官方 Telegram 客户端需要修改服务器 endpoint 和 RSA key 才能连接；请从
 [项目官网](https://telesrv.net)获取兼容客户端。`main` 默认让包含 SFU/TURN 的单体服务
@@ -124,7 +153,8 @@ flowchart LR
 - 私聊通话信令、群通话、RTMP 直播和独立 SFU 媒体面。
 
 Telegram Desktop 是第一兼容目标，Android、iOS 和 Web 路径也在持续覆盖。
-部分高级功能仍以兼容性验证或实验为主，但对应实现都开放在本仓库中。
+部分高级功能仍以兼容性验证或实验为主，但对应实现都开放在本仓库中。与官方 Telegram
+有意不同的行为列在 [docs/telegram-differences.md](docs/telegram-differences.md)（英文）。
 
 ## 客户端
 
@@ -133,7 +163,9 @@ Telegram Desktop 是第一兼容目标，Android、iOS 和 Web 路径也在持�
 也可以自行构建只修改 endpoint 和 key 的客户端。
 
 [OwpenGram](https://owpengram.org/) 是一个支持多服务器的 Telegram 风格客户端，
-内置 `gramsrv` 支持，可以在官方网络、私有部署和社区节点之间切换。
+内置 `gramsrv` 支持，可以在官方网络、私有部署和社区节点之间切换。它只需 `host:port`
+即可添加服务器：MTProto 端口提供 `/owpengram/server-info`，包含公开 RSA 公钥、DC 以及
+在管理面板设置的 Server identity。
 
 ## 一起建设
 

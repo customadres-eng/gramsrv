@@ -23,10 +23,11 @@ func TestStarGiftCollectibleUpgradeAggregatePostgres(t *testing.T) {
 	baseDocumentID := time.Now().UnixNano() & 0x7ffffffffffff000
 	entry, err := gifts.CreateCatalogRevision(ctx, domain.StarGiftCatalogWrite{
 		Title: "Comet", Stars: 50, ConvertStars: 25, Enabled: true,
-		Document:  collectibleTestDocument(baseDocumentID, "gift.tgs"),
-		Blob:      collectibleTestBlob(baseDocumentID, "gift"),
-		Animation: collectibleTestAnimation("gift.tgs"),
-		Actor:     "integration", CommandID: "catalog-" + suffix,
+		ReleasedBy: domain.Peer{Type: domain.PeerTypeUser, ID: sender.ID},
+		Document:   collectibleTestDocument(baseDocumentID, "gift.tgs"),
+		Blob:       collectibleTestBlob(baseDocumentID, "gift"),
+		Animation:  collectibleTestAnimation("gift.tgs"),
+		Actor:      "integration", CommandID: "catalog-" + suffix,
 	})
 	if err != nil {
 		t.Fatalf("create collectible catalog gift: %v", err)
@@ -109,6 +110,16 @@ func TestStarGiftCollectibleUpgradeAggregatePostgres(t *testing.T) {
 		Owner: ownerPeer, FromUserID: sender.ID, GiftID: entry.Gift.ID, RevisionID: entry.Gift.RevisionID,
 		Date: 1700001000, ConvertStars: 25, Message: "original",
 	})
+	// A catalog update after purchase must not change the original issuer.
+	if _, err := gifts.CreateCatalogRevision(ctx, domain.StarGiftCatalogWrite{
+		GiftID: entry.Gift.ID, Title: "Changed Comet", Stars: 50, ConvertStars: 25, Enabled: true,
+		ReleasedBy: ownerPeer,
+		Document:   collectibleTestDocument(baseDocumentID+99, "gift-updated.tgs"),
+		Blob:       collectibleTestBlob(baseDocumentID+99, "gift-updated"), Animation: collectibleTestAnimation("gift-updated.tgs"),
+		Actor: "integration", CommandID: "catalog-update-" + suffix,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	savedID := saved.ID
 	stars := NewStarsStore(pool)
 	if _, _, err := stars.EnsureGrant(ctx, owner.ID, 1000, 1700001001); err != nil {
@@ -119,10 +130,18 @@ func TestStarGiftCollectibleUpgradeAggregatePostgres(t *testing.T) {
 		UserID: owner.ID, Ref: domain.SavedStarGiftRef{Owner: ownerPeer, MsgID: saved.MsgID},
 		KeepOriginalDetails: true, ChargeStars: 100, FormID: 991,
 		CommandKey: "paid-" + suffix, Date: 1700001002,
+		// This aggregate test asserts these exact attributes; keep the production
+		// random sampler out of this fixture's expected-name assertions.
+		ModelAttributeID:    poolRevision.Models[0].ID,
+		PatternAttributeID:  poolRevision.Patterns[0].ID,
+		BackdropAttributeID: poolRevision.Backdrops[0].ID,
 	}
 	upgraded, err := upgrades.UpgradeStarGift(ctx, req)
 	if err != nil {
 		t.Fatalf("upgrade star gift: %v", err)
+	}
+	if upgraded.Unique.ReleasedBy != (domain.Peer{Type: domain.PeerTypeUser, ID: sender.ID}) || upgraded.Unique.Title != "Comet" {
+		t.Fatalf("upgrade lost immutable issuer/title: %+v", upgraded.Unique)
 	}
 	if upgraded.Duplicate || upgraded.Unique.Num != 1 || upgraded.Unique.Slug != "comet-"+suffix+"-1" ||
 		upgraded.Unique.Model.Name != "Aurora" || upgraded.Unique.Pattern.Name != "Orbit" ||
@@ -210,6 +229,9 @@ WHERE owner_user_id=$1 AND msg_id=$2`, sender.ID, ownerMessage.ID).Scan(&senderA
 	replayed, err := upgrades.UpgradeStarGift(ctx, req)
 	if err != nil {
 		t.Fatalf("replay upgrade: %v", err)
+	}
+	if replayed.Unique.ReleasedBy != upgraded.Unique.ReleasedBy {
+		t.Fatal("replay changed issuer")
 	}
 	if !replayed.Duplicate || replayed.Unique.ID != upgraded.Unique.ID || replayed.Balance.Balance != 900 ||
 		upgradedSourceEditForUser(replayed, owner.ID).Event.Pts != ownerSourceEdit.Event.Pts {
@@ -518,6 +540,76 @@ UPDATE star_gift_collectible_revisions SET status='published', published_at=now(
 	}
 }
 
+// The upgrade preview samples only positive weights, so zero-weight backdrops
+// must not make up the two backdrops the activation trigger requires.
+func TestStarGiftCollectiblePreviewActivationIgnoresZeroWeightPostgres(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	suffix := randomSuffix(t)
+	baseDocumentID := time.Now().UnixNano() & 0x7ffffffffffff000
+	gifts := NewStarGiftStore(pool)
+	entry, err := gifts.CreateCatalogRevision(ctx, domain.StarGiftCatalogWrite{
+		Title: "Zero Weight Preview " + suffix, Stars: 10, ConvertStars: 5, Enabled: true,
+		Document: collectibleTestDocument(baseDocumentID, "zero-weight-preview.tgs"), Blob: collectibleTestBlob(baseDocumentID, "zero-weight-preview"),
+		Animation: collectibleTestAnimation("zero-weight-preview.tgs"), Actor: "integration", CommandID: "zero-weight-preview-catalog-" + suffix,
+	})
+	if err != nil {
+		t.Fatalf("create zero-weight catalog: %v", err)
+	}
+	animation := collectibleTestAnimation("zero-weight-preview-attribute.tgs")
+	publishRevision := func(revision int, backdropWeights ...int) int64 {
+		t.Helper()
+		var revisionID int64
+		if err := pool.QueryRow(ctx, `
+INSERT INTO star_gift_collectible_revisions
+    (gift_id, revision, upgrade_stars, supply_total, slug_prefix, status, created_by, command_id)
+VALUES ($1, $2, 10, 10, $3, 'draft', 'integration', $4)
+RETURNING id`, entry.Gift.ID, revision, fmt.Sprintf("zero-%s-%d", suffix, revision),
+			fmt.Sprintf("zero-weight-preview-pool-%s-%d", suffix, revision)).Scan(&revisionID); err != nil {
+			t.Fatalf("insert revision %d: %v", revision, err)
+		}
+		if _, err := pool.Exec(ctx, `
+INSERT INTO star_gift_collectible_models
+    (collectible_revision_id, name, document_id, animation_json, animation_sha256, source_name, source_format,
+     width, height, frame_rate, in_point, out_point, rarity_kind, rarity_permille, crafted, sort_order)
+VALUES ($1, 'Only Model', $2, $3::jsonb, $4, 'model.tgs', 'tgs', 512, 512, 30, 0, 60, 'permille', 1000, false, 0)`,
+			revisionID, baseDocumentID, string(animation.JSON), animation.SHA256); err != nil {
+			t.Fatalf("insert revision %d model: %v", revision, err)
+		}
+		if _, err := pool.Exec(ctx, `
+INSERT INTO star_gift_collectible_patterns
+    (collectible_revision_id, name, document_id, animation_json, animation_sha256, source_name, source_format,
+     width, height, frame_rate, in_point, out_point, rarity_kind, rarity_permille, sort_order)
+VALUES ($1, 'Only Pattern', $2, $3::jsonb, $4, 'pattern.tgs', 'tgs', 512, 512, 30, 0, 60, 'permille', 1000, 0)`,
+			revisionID, baseDocumentID, string(animation.JSON), animation.SHA256); err != nil {
+			t.Fatalf("insert revision %d pattern: %v", revision, err)
+		}
+		for index, weight := range backdropWeights {
+			if _, err := pool.Exec(ctx, `
+INSERT INTO star_gift_collectible_backdrops
+    (collectible_revision_id, name, backdrop_id, center_color, edge_color, pattern_color, text_color,
+     rarity_kind, rarity_permille, sort_order)
+VALUES ($1, $2, $3, 1, 2, 3, 4, 'permille', $4, $3)`, revisionID, fmt.Sprintf("Backdrop %d", index+1), index+1, weight); err != nil {
+				t.Fatalf("insert revision %d backdrop weight %d: %v", revision, weight, err)
+			}
+		}
+		if _, err := pool.Exec(ctx, `
+UPDATE star_gift_collectible_revisions SET status='published', published_at=now() WHERE id=$1`, revisionID); err != nil {
+			t.Fatalf("publish revision %d directly: %v", revision, err)
+		}
+		return revisionID
+	}
+
+	oneDrawable := publishRevision(1, 1000, 0, 0)
+	if _, err := pool.Exec(ctx, `UPDATE star_gift_catalog SET collectible_revision_id=$2 WHERE gift_id=$1`, entry.Gift.ID, oneDrawable); err == nil {
+		t.Fatal("database activated a preview pool with one drawable backdrop and zero-weight extras")
+	}
+	twoDrawable := publishRevision(2, 999, 1, 0)
+	if _, err := pool.Exec(ctx, `UPDATE star_gift_catalog SET collectible_revision_id=$2 WHERE gift_id=$1`, entry.Gift.ID, twoDrawable); err != nil {
+		t.Fatalf("activate a preview pool with two drawable backdrops and a zero-weight one: %v", err)
+	}
+}
+
 func TestStarGiftUpgradeWithoutCraftedModelDoesNotAdvertiseCraft(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -629,8 +721,9 @@ func TestAdminUniqueStarGiftGrantIsAtomicAndReplayable(t *testing.T) {
 	baseDocumentID := time.Now().UnixNano() & 0x7ffffffffffff000
 	entry, err := gifts.CreateCatalogRevision(ctx, domain.StarGiftCatalogWrite{
 		Title: "Admin Grant " + suffix, Stars: 50, ConvertStars: 25, Enabled: true,
-		Document: collectibleTestDocument(baseDocumentID, "admin-grant-gift.tgs"),
-		Blob:     collectibleTestBlob(baseDocumentID, "admin-grant-gift"), Animation: collectibleTestAnimation("admin-grant-gift.tgs"),
+		ReleasedBy: domain.Peer{Type: domain.PeerTypeUser, ID: recipient.ID},
+		Document:   collectibleTestDocument(baseDocumentID, "admin-grant-gift.tgs"),
+		Blob:       collectibleTestBlob(baseDocumentID, "admin-grant-gift"), Animation: collectibleTestAnimation("admin-grant-gift.tgs"),
 		Actor: "integration", CommandID: "admin-grant-catalog-" + suffix,
 	})
 	if err != nil {
@@ -703,6 +796,9 @@ func TestAdminUniqueStarGiftGrantIsAtomicAndReplayable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("grant admin unique gift: %v", err)
 	}
+	if granted.Unique.ReleasedBy != entry.Gift.ReleasedBy {
+		t.Fatalf("admin grant issuer = %+v, want %+v", granted.Unique.ReleasedBy, entry.Gift.ReleasedBy)
+	}
 	action := granted.Send.RecipientMessage.Media.ServiceAction.StarGiftUnique
 	if granted.Duplicate || granted.Saved.MsgID <= 0 || granted.Saved.MsgID != granted.Saved.UpgradeMsgID ||
 		granted.Saved.UniqueGiftID != granted.Unique.ID || granted.Unique.Num != 1 ||
@@ -735,6 +831,70 @@ func TestAdminUniqueStarGiftGrantIsAtomicAndReplayable(t *testing.T) {
 	}
 	if issued != 1 || commandCount != 1 {
 		t.Fatalf("replay duplicated aggregate: issued=%d commands=%d", issued, commandCount)
+	}
+}
+
+func TestAdminUniqueStarGiftGrantDeliversWhenRecipientBlocked(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	suffix := randomSuffix(t)
+	now := int(time.Now().Unix())
+	recipient := createTestUser(t, ctx, NewUserStore(pool), "+1788"+suffix+"62", "BlockedGiftRecipient", "")
+	gifts := NewStarGiftStore(pool)
+	baseDocumentID := time.Now().UnixNano() & 0x7ffffffffffff000
+	entry, err := gifts.CreateCatalogRevision(ctx, domain.StarGiftCatalogWrite{
+		Title: "Blocked Grant " + suffix, Stars: 50, ConvertStars: 25, Enabled: true,
+		Document: collectibleTestDocument(baseDocumentID, "blocked-grant-gift.tgs"),
+		Blob:     collectibleTestBlob(baseDocumentID, "blocked-grant-gift"), Animation: collectibleTestAnimation("blocked-grant-gift.tgs"),
+		Actor: "integration", CommandID: "blocked-grant-catalog-" + suffix,
+	})
+	if err != nil {
+		t.Fatalf("create blocked grant catalog gift: %v", err)
+	}
+	revision, err := gifts.PublishCollectibleRevision(ctx, domain.StarGiftCollectibleWrite{
+		GiftID: entry.Gift.ID, UpgradeStars: 100, SupplyTotal: 2, SlugPrefix: "blocked-grant-" + suffix,
+		Models: []domain.StarGiftCollectibleAttribute{
+			{Kind: domain.StarGiftCollectibleModel, Name: "Model One", RarityKind: domain.StarGiftRarityPermille, RarityPermille: 500,
+				Document: collectibleTestDocumentPtr(baseDocumentID+1, "blocked-model-one.tgs"), Blob: collectibleTestBlobPtr(baseDocumentID+1, "blocked-model-one"), Animation: collectibleTestAnimationPtr("blocked-model-one.tgs")},
+		},
+		Patterns: []domain.StarGiftCollectibleAttribute{
+			{Kind: domain.StarGiftCollectiblePattern, Name: "Pattern One", RarityKind: domain.StarGiftRarityPermille, RarityPermille: 500,
+				Document: collectibleTestPatternDocumentPtr(baseDocumentID+2, "blocked-pattern-one.tgs"), Blob: collectibleTestBlobPtr(baseDocumentID+2, "blocked-pattern-one"), Animation: collectibleTestAnimationPtr("blocked-pattern-one.tgs")},
+		},
+		Backdrops: []domain.StarGiftCollectibleAttribute{
+			{Kind: domain.StarGiftCollectibleBackdrop, Name: "Backdrop One", BackdropID: 1, CenterColor: 0x112233, EdgeColor: 0x223344, PatternColor: 0x334455, TextColor: 0xffffff, RarityKind: domain.StarGiftRarityPermille, RarityPermille: 500},
+			{Kind: domain.StarGiftCollectibleBackdrop, Name: "Backdrop Two", BackdropID: 2, CenterColor: 0xaabbcc, EdgeColor: 0x778899, PatternColor: 0xddeeff, TextColor: 0x111111, RarityKind: domain.StarGiftRarityPermille, RarityPermille: 500},
+		},
+		Actor: "integration", CommandID: "blocked-grant-pool-" + suffix,
+	})
+	if err != nil {
+		t.Fatalf("publish blocked grant collectible pool: %v", err)
+	}
+	upgrades := NewStarGiftUpgradeStore(pool, NewMessageStore(pool))
+	req := domain.AdminStarGiftGrant{
+		SenderID: domain.OfficialSystemUserID, Recipient: domain.Peer{Type: domain.PeerTypeUser, ID: recipient.ID},
+		GiftID: entry.Gift.ID, Upgrade: true, CommandKey: "admin-blocked-" + suffix, Date: now,
+		Message: "blocked collected", RecipientBlocked: true,
+		ModelAttributeID: revision.Models[0].ID, PatternAttributeID: revision.Patterns[0].ID, BackdropAttributeID: revision.Backdrops[0].ID,
+	}
+	granted, err := upgrades.GrantUniqueStarGift(ctx, req)
+	if err != nil {
+		t.Fatalf("grant admin unique gift with blocked recipient: %v", err)
+	}
+	if granted.Duplicate || granted.Saved.MsgID <= 0 || granted.Saved.UpgradeMsgID <= 0 ||
+		granted.Unique.Num != 1 || granted.Unique.ID <= 0 {
+		t.Fatalf("blocked-recipient grant result=%+v", granted)
+	}
+	var savedCount, uniqueCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM peer_star_gifts WHERE owner_peer_type='user' AND owner_peer_id=$1 AND gift_id=$2`,
+		recipient.ID, entry.Gift.ID).Scan(&savedCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM unique_star_gifts WHERE gift_id=$1`, entry.Gift.ID).Scan(&uniqueCount); err != nil {
+		t.Fatal(err)
+	}
+	if savedCount != 1 || uniqueCount != 1 {
+		t.Fatalf("blocked-recipient grant state: saved=%d unique=%d", savedCount, uniqueCount)
 	}
 }
 
@@ -832,4 +992,61 @@ func upgradedSourceEditForUser(result domain.StarGiftUpgradeResult, userID int64
 		}
 	}
 	return domain.EditedMessageForUser{UserID: userID}
+}
+
+func TestStarGiftFreeUpgradePostgres(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	suffix := randomSuffix(t)
+	users := NewUserStore(pool)
+	sender := createTestUser(t, ctx, users, "+1789"+suffix+"41", "FreeSender", "")
+	owner := createTestUser(t, ctx, users, "+1789"+suffix+"42", "FreeOwner", "")
+	peer := domain.Peer{Type: domain.PeerTypeUser, ID: owner.ID}
+	gifts := NewStarGiftStore(pool)
+	messages := NewMessageStore(pool)
+	upgrades := NewStarGiftUpgradeStore(pool, messages)
+	base := time.Now().UnixNano() & 0x7ffffffffffff000
+	for _, price := range []int64{0, 100} {
+		entry, err := gifts.CreateCatalogRevision(ctx, domain.StarGiftCatalogWrite{
+			Title: "Free auction gift", Stars: 50, ConvertStars: 25, Enabled: true,
+			Document: collectibleTestDocument(base, "gift.tgs"), Blob: collectibleTestBlob(base, "gift"), Animation: collectibleTestAnimation("gift.tgs"),
+			Actor: "integration", CommandID: fmt.Sprintf("free-catalog-%s-%d", suffix, price),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = gifts.PublishCollectibleRevision(ctx, domain.StarGiftCollectibleWrite{
+			GiftID: entry.Gift.ID, UpgradeStars: price, SupplyTotal: 2, SlugPrefix: fmt.Sprintf("free-%s-%d", suffix, price),
+			Models:    []domain.StarGiftCollectibleAttribute{{Kind: domain.StarGiftCollectibleModel, Name: "Model", RarityKind: domain.StarGiftRarityPermille, RarityPermille: 1000, Document: collectibleTestDocumentPtr(base+1, "model.tgs"), Blob: collectibleTestBlobPtr(base+1, "model"), Animation: collectibleTestAnimationPtr("model.tgs")}},
+			Patterns:  []domain.StarGiftCollectibleAttribute{{Kind: domain.StarGiftCollectiblePattern, Name: "Pattern", RarityKind: domain.StarGiftRarityPermille, RarityPermille: 1000, Document: collectibleTestPatternDocumentPtr(base+2, "pattern.tgs"), Blob: collectibleTestBlobPtr(base+2, "pattern"), Animation: collectibleTestAnimationPtr("pattern.tgs")}},
+			Backdrops: []domain.StarGiftCollectibleAttribute{{Kind: domain.StarGiftCollectibleBackdrop, Name: "Blue", BackdropID: 1, RarityKind: domain.StarGiftRarityPermille, RarityPermille: 500}, {Kind: domain.StarGiftCollectibleBackdrop, Name: "Red", BackdropID: 2, RarityKind: domain.StarGiftRarityPermille, RarityPermille: 500}},
+			Actor:     "integration", CommandID: fmt.Sprintf("free-pool-%s-%d", suffix, price),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, form := range []int64{0, 7788} {
+			saved := createCollectibleSavedGift(t, ctx, messages, gifts, entry.Gift, domain.SavedStarGift{Owner: peer, FromUserID: sender.ID, GiftID: entry.Gift.ID, RevisionID: entry.Gift.RevisionID, Date: 1700001000 + i})
+			req := domain.StarGiftUpgradeRequest{UserID: owner.ID, Ref: domain.SavedStarGiftRef{Owner: peer, MsgID: saved.MsgID}, ChargeStars: 0, FormID: form, CommandKey: fmt.Sprintf("free-upgrade-%s-%d-%d", suffix, price, i), Date: 1700001010 + i}
+			result, err := upgrades.UpgradeStarGift(ctx, req)
+			if price > 0 {
+				if !errors.Is(err, domain.ErrStarGiftCollectibleUnavailable) {
+					t.Fatalf("paid pool allowed free upgrade: %v", err)
+				}
+				continue
+			}
+			if err != nil || result.Unique.ID == 0 || result.Balance.Balance != 0 {
+				t.Fatalf("free mint=%+v err=%v", result, err)
+			}
+			replay, err := upgrades.UpgradeStarGift(ctx, req)
+			if err != nil || !replay.Duplicate || replay.Unique.ID != result.Unique.ID {
+				t.Fatalf("free replay=%+v err=%v", replay, err)
+			}
+		}
+		base += 10
+	}
+	var debits int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM stars_transactions WHERE user_id=$1`, owner.ID).Scan(&debits); err != nil || debits != 0 {
+		t.Fatalf("free upgrade charged stars: count=%d err=%v", debits, err)
+	}
 }

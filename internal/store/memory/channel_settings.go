@@ -119,13 +119,16 @@ func (s *ChannelStore) EditChannelAbout(_ context.Context, req domain.EditChanne
 }
 
 func (s *ChannelStore) CheckUsername(_ context.Context, userID, channelID int64, username string) (bool, error) {
-	if userID == 0 || channelID == 0 || strings.TrimSpace(username) == "" {
+	if userID == 0 || channelID < 0 || strings.TrimSpace(username) == "" {
 		return false, domain.ErrChannelInvalid
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if _, err := s.channelForMemberLocked(userID, channelID); err != nil {
-		return false, err
+	// channelID 0: a channel being created; only whether the name is free.
+	if channelID != 0 {
+		if _, err := s.channelForMemberLocked(userID, channelID); err != nil {
+			return false, err
+		}
 	}
 	usernameLower := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(username, "@")))
 	for id, channel := range s.channels {
@@ -413,8 +416,8 @@ func (s *ChannelStore) SetChannelPhoto(_ context.Context, userID, channelID int6
 	}, nil
 }
 
-func (s *ChannelStore) SetSignatures(_ context.Context, userID, channelID int64, enabled bool) (domain.Channel, error) {
-	if userID == 0 || channelID == 0 {
+func (s *ChannelStore) SetSignatures(_ context.Context, userID, channelID int64, enabled, profiles bool) (domain.Channel, error) {
+	if userID == 0 || channelID == 0 || profiles && !enabled {
 		return domain.Channel{}, domain.ErrChannelInvalid
 	}
 	s.mu.Lock()
@@ -427,8 +430,13 @@ func (s *ChannelStore) SetSignatures(_ context.Context, userID, channelID int64,
 	if !canChangeChannelInfo(member) {
 		return domain.Channel{}, domain.ErrChannelAdminRequired
 	}
+	if profiles && (!channel.Broadcast || channel.Megagroup) {
+		return domain.Channel{}, domain.ErrChannelInvalid
+	}
+	prevProfiles := channel.SignatureProfiles
 	prev := channel.Signatures
 	channel.Signatures = enabled
+	channel.SignatureProfiles = profiles
 	s.channels[channelID] = channel
 	if prev != enabled {
 		s.appendChannelAdminLogLocked(domain.ChannelAdminLogEvent{
@@ -438,6 +446,12 @@ func (s *ChannelStore) SetSignatures(_ context.Context, userID, channelID int64,
 			Type:      domain.ChannelAdminLogToggleSignatures,
 			PrevBool:  prev,
 			NewBool:   enabled,
+		})
+	}
+	if prevProfiles != profiles {
+		s.appendChannelAdminLogLocked(domain.ChannelAdminLogEvent{
+			ChannelID: channelID, UserID: userID, Date: int(time.Now().Unix()),
+			Type: domain.ChannelAdminLogToggleSignatureProfiles, PrevBool: prevProfiles, NewBool: profiles,
 		})
 	}
 	return channel, nil

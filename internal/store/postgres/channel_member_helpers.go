@@ -240,6 +240,26 @@ ON CONFLICT (channel_id, user_id) DO UPDATE SET
 	return upsertUserChannelMemberIndexTx(ctx, tx, channel, member)
 }
 
+// resetPrehistoryBoundaryTx zeroes a purely prehistory-sourced read boundary when a user "becomes a member again".
+// available_min_id only increases (upsert/batch/clear history are all GREATEST), so when re-joining or
+// being re-added by an admin, if the channel has hidden history disabled it must be explicitly lowered, otherwise the member permanently sees an empty channel.
+// A boundary carrying history_clear_anchor comes from the member's own "clear history" and has owner-local semantics; it is not reset.
+func resetPrehistoryBoundaryTx(ctx context.Context, tx pgx.Tx, channel domain.Channel, userID int64) error {
+	if channel.PreHistoryHidden || userID == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `
+UPDATE channel_members
+SET available_min_id = 0,
+    updated_at = now()
+WHERE channel_id = $1 AND user_id = $2
+  AND available_min_id > 0
+  AND COALESCE(history_clear_anchor_id, 0) = 0`, channel.ID, userID); err != nil {
+		return fmt.Errorf("reset prehistory member boundary: %w", err)
+	}
+	return nil
+}
+
 func upsertUserChannelMemberIndexTx(ctx context.Context, tx pgx.Tx, channel domain.Channel, member domain.ChannelMember) error {
 	if channel.ID == 0 || member.UserID == 0 {
 		return nil

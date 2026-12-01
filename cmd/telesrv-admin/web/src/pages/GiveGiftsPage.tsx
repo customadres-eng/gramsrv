@@ -1,7 +1,6 @@
 import { Gift, RefreshCw, Search } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { api, errorMessage } from "../api";
-import { SectionTabs, grantsTabs } from "../components/SectionTabs";
 import { StaticLottie } from "../components/StaticLottie";
 import { Alert, Badge, PageFrame } from "../components/ui";
 import { useI18n } from "../i18n";
@@ -21,9 +20,9 @@ export function GiveGiftsPage({ navigate }: { navigate: Navigate }) {
     setBusy(true);
     setError("");
     try {
-      const rows = (await api.gifts()).Gifts ?? [];
+      const rows = ((await api.gifts()).Gifts ?? []).filter((gift) => gift.Enabled);
       setGifts(rows);
-      setSelected((current) => current ?? rows[0] ?? null);
+      setSelected((current) => rows.find((gift) => gift.GiftID === current?.GiftID) ?? rows[0] ?? null);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -45,7 +44,6 @@ export function GiveGiftsPage({ navigate }: { navigate: Navigate }) {
     <PageFrame title={t("giveGifts.pageTitle")} eyebrow={t("giveGifts.eyebrow")} actions={
       <button className="btn" type="button" onClick={() => load()} disabled={busy}><RefreshCw size={15} /> {t("common.refresh")}</button>
     }>
-      <SectionTabs tabs={grantsTabs} active="/give-gifts" navigate={navigate} />
       {error && <Alert>{error}</Alert>}
       <p className="give-gift-upgrade-note">{t("giveGifts.hint")}</p>
       <div className="give-gift-layout">

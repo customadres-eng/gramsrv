@@ -6,9 +6,16 @@
 // Usage:
 //
 //	SESSION=/path/to/session giftfetch -out <directory>
+//	SESSION=/path/to/session giftfetch -login-qr
+//
+// payments.getStarGifts only answers for an authorized *user* session, so API
+// credentials alone are never enough. -login-qr obtains that session through a
+// QR login, which needs neither a phone number nor an SMS code, and writes it to
+// the SESSION path for every later fetch to reuse.
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -17,6 +24,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -29,11 +37,15 @@ import (
 
 	"github.com/iamxvbaba/td/bin"
 	"github.com/iamxvbaba/td/telegram"
+	"github.com/iamxvbaba/td/telegram/auth/qrlogin"
 	"github.com/iamxvbaba/td/telegram/dcs"
 	"github.com/iamxvbaba/td/telegram/downloader"
 	"github.com/iamxvbaba/td/tg"
+	"github.com/iamxvbaba/td/tgerr"
 	"golang.org/x/net/proxy"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/term"
+	"rsc.io/qr"
 
 	"telesrv/internal/app/stargifts"
 )
@@ -48,6 +60,10 @@ const (
 	maxDocuments       = 50000
 	maxWorkers         = 128
 	floodWaitMargin    = 5 * time.Second
+	// defaultFetchTimeout covers the entire fetch: a full document download can take a long time.
+	defaultFetchTimeout = 4 * time.Hour
+	// defaultLoginTimeout only needs to cover a single QR scan: the QR code expires in ~30 seconds and Auth reissues it automatically.
+	defaultLoginTimeout = 15 * time.Minute
 )
 
 type catalogManifest struct {
@@ -202,14 +218,36 @@ func main() {
 	workers := flag.Int("workers", defaultWorkers, "concurrent document downloads")
 	reuseMetadata := flag.Bool("reuse-metadata", false, "reuse and strictly decode catalog.tl plus upgrade-attributes/*.tl instead of refetching metadata")
 	allowedMissingThumbsRaw := flag.String("allow-missing-thumb", "", "comma-separated document_id:photo|video:type entries that may be recorded as explicitly missing after a failed download")
+	loginQR := flag.Bool("login-qr", false, "authorize the SESSION file through a QR login and exit without fetching (Telegram -> Settings -> Devices -> Link Desktop Device)")
+	qrPNG := flag.String("qr-png", "", "also write each rotated QR login token as a PNG to this path (default: <session>.qr.png)")
 	flag.Parse()
-	if strings.TrimSpace(*outDir) == "" {
-		fmt.Fprintln(os.Stderr, "usage: SESSION=/path/to/session giftfetch -out <directory>")
-		os.Exit(2)
-	}
+
 	session := strings.TrimSpace(os.Getenv("SESSION"))
 	if session == "" {
 		fmt.Fprintln(os.Stderr, "ERROR: SESSION is required")
+		os.Exit(2)
+	}
+
+	// The SOCKS5 egress is shared by QR login and catalog fetching, so it is resolved only once.
+	opts, err := clientOptions(session)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ERROR:", err)
+		os.Exit(2)
+	}
+
+	if *loginQR {
+		// Login only needs the update channel to receive the loginToken: it does not fetch the catalog and does not need -out.
+		dispatcher := tg.NewUpdateDispatcher()
+		opts.UpdateHandler = dispatcher
+		run(defaultLoginTimeout, opts, func(ctx context.Context, client *telegram.Client) error {
+			return loginQRToken(ctx, client, dispatcher, qrPNGPath(session, *qrPNG))
+		})
+		return
+	}
+
+	if strings.TrimSpace(*outDir) == "" {
+		fmt.Fprintln(os.Stderr, "usage: SESSION=/path/to/session giftfetch -out <directory>")
+		fmt.Fprintln(os.Stderr, "       SESSION=/path/to/session giftfetch -login-qr")
 		os.Exit(2)
 	}
 	if *maxDocBytes <= 0 || *maxDocBytes > 256<<20 {
@@ -226,46 +264,193 @@ func main() {
 		os.Exit(2)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Hour)
-	defer cancel()
-
-	opts := telegram.Options{
-		SessionStorage: &telegram.FileSessionStorage{Path: session},
-	}
-	if socksProxy := strings.TrimSpace(os.Getenv("SOCKS5_PROXY")); socksProxy != "" {
-		proxyConfig, err := parseSOCKS5Proxy(socksProxy)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "ERROR: invalid SOCKS5_PROXY: %v\n", err)
-			os.Exit(2)
-		}
-		dialer, err := proxy.SOCKS5("tcp", proxyConfig.Address, proxyConfig.Auth, proxy.Direct)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "ERROR: invalid SOCKS5_PROXY: %v\n", err)
-			os.Exit(2)
-		}
-		opts.Resolver = dcs.Plain(dcs.PlainOptions{
-			Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return dialer.Dial(network, addr)
-			},
-		})
-	}
-
-	client := telegram.NewClient(apiID, apiHash, opts)
-
-	if err := client.Run(ctx, func(ctx context.Context) error {
+	run(defaultFetchTimeout, opts, func(ctx context.Context, client *telegram.Client) error {
 		status, err := client.Auth().Status(ctx)
 		if err != nil {
 			return fmt.Errorf("auth status: %w", err)
 		}
 		if !status.Authorized {
-			return errors.New("SESSION is not authorized")
+			return errors.New("SESSION is not authorized (run giftfetch -login-qr first)")
 		}
 		fmt.Println("[session authorized]")
 		return fetchCatalog(ctx, client.API(), *outDir, *maxDocBytes, *skipThumbs, *workers, *reuseMetadata, allowedMissingThumbs)
+	})
+}
+
+// run connects to official Telegram and executes fn once the connection is ready. Any failure aborts with exit code 1.
+func run(timeout time.Duration, opts telegram.Options, fn func(context.Context, *telegram.Client) error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	id, hash := apiCredentials(apiID, apiHash)
+	client := telegram.NewClient(id, hash, opts)
+	if err := client.Run(ctx, func(ctx context.Context) error {
+		return fn(ctx, client)
 	}); err != nil {
 		fmt.Fprintln(os.Stderr, "ERROR:", err)
 		os.Exit(1)
 	}
+}
+
+// loginQRToken trades a QR login for an authorized user session and persists it to SESSION.
+// No phone number or SMS code is needed: just scan the QR code printed by show from a logged-in Telegram.
+// An account with two-step verification also needs its cloud password; see resolvePassword.
+func loginQRToken(ctx context.Context, client *telegram.Client, dispatcher tg.UpdateDispatcher, pngPath string) error {
+	status, err := client.Auth().Status(ctx)
+	if err != nil {
+		return fmt.Errorf("auth status: %w", err)
+	}
+	if status.Authorized {
+		fmt.Println("[session already authorized]")
+		return nil
+	}
+
+	// OnLoginToken relies on the dispatcher's handlers map; a map is a reference type, and opts.UpdateHandler
+	// holds the same one, so passing a value copy here still receives loginToken updates.
+	authorization, err := client.QR().Auth(ctx, qrlogin.OnLoginToken(dispatcher), func(_ context.Context, token qrlogin.Token) error {
+		fmt.Println("[qr] scan in Telegram -> Settings -> Devices -> Link Desktop Device")
+		return showLoginQR(token.URL(), pngPath)
+	})
+	if tgerr.Is(err, "SESSION_PASSWORD_NEEDED") {
+		// The scan was accepted, but the account has two-step verification:
+		// auth.checkPassword finishes the login on the same connection.
+		fmt.Println("[2fa] two-step verification password is required")
+		pass, passErr := resolvePassword()
+		if passErr != nil {
+			return fmt.Errorf("resolve 2fa password: %w", passErr)
+		}
+		authorization, err = client.Auth().Password(ctx, pass)
+		if err != nil {
+			return fmt.Errorf("2fa password check: %w", err)
+		}
+	} else if err != nil {
+		return fmt.Errorf("qr login: %w", err)
+	}
+	user, ok := authorization.User.AsNotEmpty()
+	if !ok {
+		return fmt.Errorf("unexpected user constructor %T", authorization.User)
+	}
+	fmt.Printf("[authorized] id=%d username=%s bot=%v\n", user.ID, user.Username, user.Bot)
+	return nil
+}
+
+// resolvePassword returns the 2FA cloud password: TG_PASSWORD when set, otherwise a
+// prompt that does not echo on a terminal, or the first line of piped stdin. The password
+// is never taken from a flag, because arguments are visible to other users through ps.
+// It is used exactly as given (a cloud password may start or end with spaces); only the
+// line terminator of a piped line is removed.
+func resolvePassword() (string, error) {
+	if pass := os.Getenv("TG_PASSWORD"); pass != "" {
+		return pass, nil
+	}
+	fd := int(os.Stdin.Fd())
+	if term.IsTerminal(fd) {
+		fmt.Fprint(os.Stderr, "Enter 2FA cloud password: ")
+		pass, err := term.ReadPassword(fd)
+		fmt.Fprintln(os.Stderr)
+		if err != nil {
+			return "", fmt.Errorf("read password: %w", err)
+		}
+		if len(pass) == 0 {
+			return "", errors.New("empty 2FA password")
+		}
+		return string(pass), nil
+	}
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("read password from stdin: %w", err)
+	}
+	pass := strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+	if pass == "" {
+		return "", errors.New("2FA password required: set TG_PASSWORD, or run in a terminal or pipe it on stdin")
+	}
+	return pass, nil
+}
+
+// qrPNGPath decides where the QR PNG is written: by default the SESSION name plus a suffix.
+func qrPNGPath(session, override string) string {
+	if override = strings.TrimSpace(override); override != "" {
+		return override
+	}
+	return session + ".qr.png"
+}
+
+// showLoginQR renders the login link as a scannable QR code.
+//
+// Official clients treat tg://login?token= only as QR content; no client supports opening it as a link,
+// so it must be drawn: print it directly in the terminal with half-block characters and also write a PNG for zoomed-in scanning.
+func showLoginQR(url, pngPath string) error {
+	// H-level error correction (65% redundancy) has more modules but tolerates more damage, which is steadier for terminal scaling and phone photos.
+	code, err := qr.Encode(url, qr.H)
+	if err != nil {
+		return fmt.Errorf("encode login qr: %w", err)
+	}
+	if pngPath != "" {
+		if err := os.WriteFile(pngPath, code.PNG(), 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "[qr] write %s: %v\n", pngPath, err)
+		} else {
+			fmt.Printf("[qr] png %s\n", pngPath)
+		}
+	}
+	fmt.Print(renderTerminalQR(code))
+	return nil
+}
+
+// renderTerminalQR draws the QR code into the terminal with half-block characters, each character carrying two rows of modules.
+func renderTerminalQR(code *qr.Code) string {
+	const (
+		quiet = 2 // quiet zone: at least two modules of white border, otherwise phone scan recognition drops sharply
+		upper = "▀"
+		lower = "▄"
+		full  = "█"
+		blank = " "
+	)
+	size := code.Size
+	dim := size + 2*quiet
+	var out strings.Builder
+	for y := 0; y < dim; y += 2 {
+		for x := 0; x < dim; x++ {
+			top := y >= quiet && y-quiet < size && x >= quiet && x-quiet < size && code.Black(x-quiet, y-quiet)
+			bottom := y+1 >= quiet && y+1-quiet < size && x >= quiet && x-quiet < size && code.Black(x-quiet, y+1-quiet)
+			switch {
+			case top && bottom:
+				out.WriteString(full)
+			case top:
+				out.WriteString(upper)
+			case bottom:
+				out.WriteString(lower)
+			default:
+				out.WriteString(blank)
+			}
+		}
+		out.WriteByte('\n')
+	}
+	return out.String()
+}
+
+// clientOptions assembles the common official-client options: session file storage and an optional SOCKS5 egress.
+func clientOptions(session string) (telegram.Options, error) {
+	opts := telegram.Options{
+		SessionStorage: &telegram.FileSessionStorage{Path: session},
+	}
+	socksProxy := strings.TrimSpace(os.Getenv("SOCKS5_PROXY"))
+	if socksProxy == "" {
+		return opts, nil
+	}
+	proxyConfig, err := parseSOCKS5Proxy(socksProxy)
+	if err != nil {
+		return telegram.Options{}, fmt.Errorf("invalid SOCKS5_PROXY: %w", err)
+	}
+	dialer, err := proxy.SOCKS5("tcp", proxyConfig.Address, proxyConfig.Auth, proxy.Direct)
+	if err != nil {
+		return telegram.Options{}, fmt.Errorf("invalid SOCKS5_PROXY: %w", err)
+	}
+	opts.Resolver = dcs.Plain(dcs.PlainOptions{
+		Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return dialer.Dial(network, addr)
+		},
+	})
+	return opts, nil
 }
 
 func parseSOCKS5Proxy(raw string) (socks5ProxyConfig, error) {
@@ -597,6 +782,31 @@ func collectRarity(class tg.StarGiftAttributeRarityClass) (rarityManifest, error
 	}
 }
 
+// starGift.title is optional; Telegram does not send a title for "regular gifts" (clients just draw the sticker),
+// and early limited gifts that sold out may omit it too. When the title is missing, the admin import shows "Unnamed official gift",
+// so here we fill in the pattern names used on the Telegram store for the fixed regular gifts; the IDs are stable and do not change between fetches.
+var regularGiftTitles = map[int64]string{
+	5170145012310081615: "Heart",
+	5170250947678437525: "Gift Box",
+	5168103777563050263: "Rose",
+	5170144170496491616: "Cake",
+	5170314324215857265: "Bouquet",
+	5170564780938756245: "Rocket",
+	6028601630662853006: "Champagne",
+	5168043875654172773: "Trophy",
+	5170690322832818290: "Ring",
+	5170521118301225164: "Diamond",
+	5992502615223568003: "Bear",
+}
+
+// giftTitle prefers the title sent by Telegram and falls back to the pattern name only for regular gifts without a title.
+func giftTitle(gift *tg.StarGift) string {
+	if title := strings.TrimSpace(gift.Title); title != "" {
+		return title
+	}
+	return regularGiftTitles[gift.ID]
+}
+
 func collectGift(index int, class tg.StarGiftClass, addDocument addDocumentFunc) (giftManifest, error) {
 	switch gift := class.(type) {
 	case *tg.StarGift:
@@ -632,7 +842,7 @@ func collectGift(index int, class tg.StarGiftClass, addDocument addDocumentFunc)
 			GiftsPerRound:       gift.GiftsPerRound,
 			AuctionStartDate:    gift.AuctionStartDate,
 			UpgradeVariants:     gift.UpgradeVariants,
-			Title:               gift.Title,
+			Title:               giftTitle(gift),
 			DocumentIDs:         []int64{doc.ID},
 		}
 		if background, ok := gift.GetBackground(); ok {
@@ -1161,4 +1371,19 @@ func writeFileAtomic(path string, data []byte) error {
 		}
 	}
 	return nil
+}
+
+// apiCredentials returns TG_API_ID/TG_API_HASH when set (the public TDesktop id
+// is rate-limited with API_ID_PUBLISHED_FLOOD), otherwise the given defaults.
+func apiCredentials(defID int, defHash string) (int, string) {
+	id, hash := defID, defHash
+	if v := strings.TrimSpace(os.Getenv("TG_API_ID")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			id = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("TG_API_HASH")); v != "" {
+		hash = v
+	}
+	return id, hash
 }

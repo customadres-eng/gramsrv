@@ -90,9 +90,6 @@ export function AccountsPage({ navigate }: { navigate: Navigate }) {
       eyebrow={data?.listing === false ? t("account.queryResults") : t("account.recentActive")}
       actions={
         <>
-          <button className="btn icon-text" type="button" onClick={() => navigate("/accounts/shared-devices")}>
-            <Smartphone size={15} /> {t("account.sharedDevices")}
-          </button>
           <button className="btn" type="button" onClick={() => loadPage(cursor)} disabled={busy}>
             <RefreshCw size={15} /> {t("common.refresh")}
           </button>

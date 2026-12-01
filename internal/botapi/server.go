@@ -40,6 +40,19 @@ type InvoiceService interface {
 	BotAPIRefundStarPayment(ctx context.Context, botID, userID int64, telegramPaymentChargeID string) (bool, error)
 }
 
+// StarGiftGatewayService exposes the Star Gift catalog and purchase to bots. It is
+// optional so lightweight Bot API gateways retain the smaller core interface; the
+// production RPC router implements it through the same durable Stars payment
+// pipeline as MTProto payments.sendStarsForm.
+type StarGiftGatewayService interface {
+	BotAPIAvailableGifts(ctx context.Context) ([]domain.StarGift, error)
+	// BotAPISendStarGift purchases and sends one gift out of the bot's Stars
+	// balance. userID and chatID are the two mutually exclusive Bot API recipient
+	// selectors; the gateway resolves whichever is non-zero into a peer. requestID
+	// is the telesrv idempotency key (empty means "charge again").
+	BotAPISendStarGift(ctx context.Context, botID, giftID, userID, chatID int64, payForUpgrade bool, message domain.PremiumGiftMessage, requestID string) (bool, error)
+}
+
 type WebAppService interface {
 	AnswerWebAppQueryFromBotAPI(ctx context.Context, botID int64, webAppQueryID string, result domain.BotInlineResult) (inlineMessageID string, err error)
 	SavePreparedInlineMessageFromBotAPI(ctx context.Context, botID, userID int64, result domain.BotInlineResult, peerTypes []string) (id string, expireDate int, err error)
@@ -64,22 +77,21 @@ type GatewayService interface {
 	BotAPIGetFile(ctx context.Context, botID int64, locationKey string, offset int64, limit int) (domain.FileChunk, bool, error)
 }
 
+// MessageActionGatewayService carries the Bot API methods that act on an
+// existing chat or message instead of sending a new one: sendChatAction,
+// editMessageCaption and editMessageReplyMarkup (gramsrv#137). Like the other
+// optional surfaces it is reached by type assertion; gateway_contract_test
+// pins the production Router to it.
+type MessageActionGatewayService interface {
+	BotAPISendChatAction(ctx context.Context, botID, chatID int64, action domain.BotAPIChatAction, topMessageID int) (bool, error)
+	BotAPIEditMessageCaption(ctx context.Context, botID, chatID int64, messageID int, caption string, entities []domain.MessageEntity, setReplyMarkup bool, replyMarkup *domain.MessageReplyMarkup) (domain.Message, error)
+	BotAPIEditMessageReplyMarkup(ctx context.Context, botID, chatID int64, messageID int, replyMarkup *domain.MessageReplyMarkup) (domain.Message, error)
+}
+
 type EphemeralGatewayService interface {
 	BotAPISendEphemeral(ctx context.Context, input domain.BotAPIEphemeralSendInput) (domain.EphemeralMessage, error)
 	BotAPIEditEphemeral(ctx context.Context, input domain.BotAPIEphemeralEditInput) (bool, error)
 	BotAPIDeleteEphemeral(ctx context.Context, botUserID, chatID, receiverUserID int64, messageID int) (bool, error)
-}
-
-// StarGiftGatewayService exposes the Star Gift catalog and purchase to bots. It is
-// optional so a deployment without a gift catalog keeps answering these methods
-// with METHOD_NOT_FOUND rather than failing to construct the gateway.
-type StarGiftGatewayService interface {
-	BotAPIAvailableGifts(ctx context.Context) ([]domain.StarGift, error)
-	// BotAPISendStarGift purchases and sends one gift out of the bot's Stars
-	// balance. userID and chatID are the two mutually exclusive Bot API recipient
-	// selectors; the gateway resolves whichever is non-zero into a peer. requestID
-	// is the telesrv idempotency key (empty means "charge again").
-	BotAPISendStarGift(ctx context.Context, botID, giftID, userID, chatID int64, payForUpgrade bool, message domain.PremiumGiftMessage, requestID string) (bool, error)
 }
 
 // PremiumGatewayService is optional so lightweight Bot API gateways retain the
@@ -124,7 +136,16 @@ type GatewayWebhookControl interface {
 	ConfirmBotAPIWebhookDelivery(ctx context.Context, botID, updateID int64) error
 }
 
-func Start(ctx context.Context, addr string, bots BotsService, users UsersService, webapps WebAppService, invoices InvoiceService, gateway GatewayService, logger *zap.Logger) (*http.Server, error) {
+// Option configures the Bot API gateway.
+type Option func(*handler)
+
+// WithPrivateWebhookNetworks permits internal webhook destinations for trusted
+// self-hosted bots. It grants every bot access to the server's network.
+func WithPrivateWebhookNetworks(allow bool) Option {
+	return func(h *handler) { h.webhookClient = webhookHTTPClient(allow) }
+}
+
+func Start(ctx context.Context, addr string, bots BotsService, users UsersService, webapps WebAppService, invoices InvoiceService, gateway GatewayService, logger *zap.Logger, options ...Option) (*http.Server, error) {
 	if strings.TrimSpace(addr) == "" {
 		return nil, nil
 	}
@@ -132,6 +153,9 @@ func Start(ctx context.Context, addr string, bots BotsService, users UsersServic
 		logger = zap.NewNop()
 	}
 	handler := &handler{bots: bots, users: users, webapps: webapps, invoices: invoices, gateway: gateway, logger: logger, webhookClient: newWebhookHTTPClient()}
+	for _, option := range options {
+		option(handler)
+	}
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           handler.routes(),
@@ -144,9 +168,9 @@ func Start(ctx context.Context, addr string, bots BotsService, users UsersServic
 		return nil, err
 	}
 	go func() {
-		logger.Info("Bot API 网关已启用", zap.String("addr", addr))
+		logger.Info("Bot API gateway enabled", zap.String("addr", addr))
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Warn("Bot API 网关退出", zap.Error(err))
+			logger.Warn("Bot API gateway exited", zap.Error(err))
 		}
 	}()
 	if webhooks, ok := gateway.(GatewayWebhookControl); ok {
@@ -170,6 +194,46 @@ type handler struct {
 	logger        *zap.Logger
 	polls         botAPIPollRegistry
 	webhookClient *http.Client
+	freezes       BotAPIFreezeChecker
+}
+
+// BotAPIFreezeChecker reports whether a bot or its owner is frozen.
+type BotAPIFreezeChecker interface {
+	AccountFreeze(ctx context.Context, userID int64) (domain.AccountFreeze, bool, error)
+}
+
+// WithFreezeChecker refuses Bot API requests from a bot whose owner (or the bot
+// itself) is frozen, returning 401 BOT_BANNED.
+func WithFreezeChecker(checker BotAPIFreezeChecker) Option {
+	return func(h *handler) { h.freezes = checker }
+}
+
+// botBanned reports whether the bot or its owner is frozen. A lookup failure is
+// distinguished from a freeze so the caller can return 500, not 401.
+func (h *handler) botBanned(ctx context.Context, botID int64) (bool, error) {
+	if h.freezes == nil {
+		return false, nil
+	}
+	profile, found, err := h.bots.BotInfo(ctx, botID)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return true, nil
+	}
+	for _, id := range []int64{botID, profile.OwnerUserID} {
+		if id == 0 {
+			continue
+		}
+		freeze, ok, err := h.freezes.AccountFreeze(ctx, id)
+		if err != nil {
+			return false, err
+		}
+		if ok && freeze.Frozen {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 type botAPIPollRegistry struct {
@@ -231,6 +295,14 @@ func (h *handler) handle(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusUnauthorized, "ACCESS_TOKEN_INVALID")
 		return
 	}
+	if banned, err := h.botBanned(r.Context(), botID); err != nil {
+		h.logger.Error("bot api freeze lookup failed", zap.Int64("bot_id", botID), zap.Error(err))
+		writeAPIError(w, http.StatusInternalServerError, "INTERNAL_SERVER_ERROR")
+		return
+	} else if banned {
+		writeAPIError(w, http.StatusUnauthorized, "BOT_BANNED")
+		return
+	}
 	switch strings.ToLower(method) {
 	case "getme":
 		h.getMe(w, r, botID)
@@ -272,6 +344,12 @@ func (h *handler) handle(w http.ResponseWriter, r *http.Request) {
 		h.sendEphemeralLocation(w, r, botID, true)
 	case "editmessagetext":
 		h.editMessageText(w, r, botID)
+	case "editmessagecaption":
+		h.editMessageCaption(w, r, botID)
+	case "editmessagereplymarkup":
+		h.editMessageReplyMarkup(w, r, botID)
+	case "sendchataction":
+		h.sendChatAction(w, r, botID)
 	case "deletemessage":
 		h.deleteMessage(w, r, botID)
 	case "editephemeralmessagetext":
@@ -365,9 +443,20 @@ func (h *handler) giftPremiumSubscription(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, http.StatusBadRequest, "ENTITY_TYPE_UNSUPPORTED")
 		return
 	}
-	requestID, err := botAPIRequestID(r, values)
-	if err != nil {
-		writeAPIError(w, http.StatusBadRequest, err.Error())
+	requestID := strings.TrimSpace(values["request_id"])
+	headerID := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if requestID != "" && headerID != "" && requestID != headerID {
+		writeAPIError(w, http.StatusBadRequest, "IDEMPOTENCY_KEY_INVALID")
+		return
+	}
+	if requestID == "" {
+		requestID = headerID
+	}
+	if requestID == "" {
+		requestID = randomBotAPIOwner()
+	}
+	if !validBotAPIIdempotencyKey(requestID) {
+		writeAPIError(w, http.StatusBadRequest, "IDEMPOTENCY_KEY_INVALID")
 		return
 	}
 	success, err := gateway.BotAPIGiftPremiumSubscription(
@@ -386,12 +475,15 @@ func (h *handler) giftPremiumSubscription(w http.ResponseWriter, r *http.Request
 	writeAPIOK(w, success)
 }
 
-// sendGift 实现 Bot API sendGift：机器人用自身 Stars 余额买一份星礼物送给用户或频道。
+// sendGift implements the Bot API sendGift: a bot buys a star gift from its own Stars balance
+// and sends it to a user or channel.
 //
-// 参数遵循官方 Bot API 形态：gift_id 必填，user_id 与 chat_id 二选一（互斥），
-// pay_for_upgrade 购买 collectible 升级，text/text_parse_mode/text_entities 是随礼物
-// 显示的短文本。request_id 与 Idempotency-Key 头是 telesrv 的幂等扩展，语义与
-// giftPremiumSubscription 相同：同键同请求返回 true 且不再扣款，同键不同请求报错。
+// Parameters follow the official Bot API shape: gift_id is required, user_id and chat_id are
+// mutually exclusive, pay_for_upgrade buys a collectible upgrade, and
+// text/text_parse_mode/text_entities is the short text shown with the gift. request_id and the
+// Idempotency-Key header are telesrv idempotency extensions with the same semantics as
+// giftPremiumSubscription: the same key with the same request returns true and charges no more,
+// while the same key with a different request errors.
 func (h *handler) sendGift(w http.ResponseWriter, r *http.Request, botID int64) {
 	gateway, ok := h.gateway.(StarGiftGatewayService)
 	if !ok {
@@ -410,7 +502,7 @@ func (h *handler) sendGift(w http.ResponseWriter, r *http.Request, botID int64) 
 	}
 	userID, userErr := botAPIOptionalInt64(values["user_id"])
 	chatID, chatErr := botAPIOptionalInt64(values["chat_id"])
-	// 两者都没给或都给都不是合法请求：官方模型里它们互斥，缺失时无法决定收礼人。
+	// Giving neither or both is not a valid request: in the official model they are mutually exclusive, and the recipient cannot be determined when missing.
 	if userErr != nil || chatErr != nil ||
 		(userID == 0 && chatID == 0) || (userID != 0 && chatID != 0) {
 		writeAPIError(w, http.StatusBadRequest, "CHAT_ID_INVALID")
@@ -444,8 +536,9 @@ func (h *handler) sendGift(w http.ResponseWriter, r *http.Request, botID int64) 
 		requestID,
 	)
 	if err != nil {
-		// STAR_GIFT_UNAVAILABLE 表示礼物子系统自己不可用（каталог/журнал не отвечают），
-		// а не запрос неверен: 500, иначе бот решит, что ошибся его вызов.
+		// STAR_GIFT_UNAVAILABLE means the gift subsystem itself is unavailable (the
+		// catalog/journal is not responding), not that the request was invalid: 500,
+		// otherwise the bot would think its call was wrong.
 		if description := apiErrorDescription(err); description == "STAR_GIFT_UNAVAILABLE" {
 			writeAPIError(w, http.StatusInternalServerError, description)
 			return
@@ -457,7 +550,7 @@ func (h *handler) sendGift(w http.ResponseWriter, r *http.Request, botID int64) 
 	writeAPIOK(w, success)
 }
 
-// botAPIOptionalInt64 解析可选整数字段：空值表示「未提供」，非法内容是错误。
+// botAPIOptionalInt64 parses an optional integer field: an empty value means "not provided", while invalid content is an error.
 func botAPIOptionalInt64(raw string) (int64, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -470,8 +563,9 @@ func botAPIOptionalInt64(raw string) (int64, error) {
 	return value, nil
 }
 
-// botAPIRequestID 归一化幂等键：本地 request_id 与 Idempotency-Key 头同时出现时必须
-// 一致，缺失时生成随机键——无键的重试会再次扣款，所以宁可给每个调用一个唯一键。
+// botAPIRequestID normalizes the idempotency key: when both the local request_id and the
+// Idempotency-Key header are present they must agree, and when missing a random key is generated --
+// a retry with no key charges again, so it is better to give every call a unique key.
 func botAPIRequestID(r *http.Request, values map[string]string) (string, error) {
 	requestID := strings.TrimSpace(values["request_id"])
 	headerID := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
@@ -674,6 +768,41 @@ func (h *handler) dropPendingUpdates(w http.ResponseWriter, r *http.Request, bot
 	writeAPIOK(w, true)
 }
 
+// webhookLeaseWait bounds how long setWebhook/deleteWebhook wait for an
+// in-flight delivery. A delivery holds the lease for at most one webhook round
+// trip (webhookHTTPClient timeout), so this outlasts it with some slack.
+var webhookLeaseWait = 20 * time.Second
+
+// acquireWebhookLeaseWaiting takes the webhook lease for a config change,
+// waiting out a running delivery instead of failing: Telegram never rejects
+// setWebhook/deleteWebhook because an update is being delivered, and bots that
+// call deleteWebhook right after a delivery would otherwise keep a webhook and
+// get 409 from getUpdates.
+func acquireWebhookLeaseWaiting(ctx context.Context, control GatewayWebhookControl, botID int64, owner string) (bool, error) {
+	deadline := time.NewTimer(webhookLeaseWait)
+	defer deadline.Stop()
+	backoff := 25 * time.Millisecond
+	for {
+		acquired, err := control.AcquireBotAPIWebhookLease(ctx, botID, owner, webhookLeaseTTL)
+		if err != nil || acquired {
+			return acquired, err
+		}
+		retry := time.NewTimer(backoff)
+		select {
+		case <-retry.C:
+		case <-deadline.C:
+			retry.Stop()
+			return false, nil
+		case <-ctx.Done():
+			retry.Stop()
+			return false, ctx.Err()
+		}
+		if backoff < 500*time.Millisecond {
+			backoff *= 2
+		}
+	}
+}
+
 func (h *handler) deleteWebhook(w http.ResponseWriter, r *http.Request, botID int64) {
 	values, err := requestValues(r)
 	if err != nil {
@@ -690,7 +819,7 @@ func (h *handler) deleteWebhook(w http.ResponseWriter, r *http.Request, botID in
 		writeAPIError(w, http.StatusInternalServerError, "INTERNAL_SERVER_ERROR")
 		return
 	} else if found {
-		acquired, err := control.AcquireBotAPIWebhookLease(r.Context(), botID, leaseOwner, 30*time.Second)
+		acquired, err := acquireWebhookLeaseWaiting(r.Context(), control, botID, leaseOwner)
 		if err != nil {
 			writeAPIError(w, http.StatusInternalServerError, "INTERNAL_SERVER_ERROR")
 			return
@@ -1334,7 +1463,7 @@ func (h *handler) setWebhook(w http.ResponseWriter, r *http.Request, botID int64
 		writeAPIError(w, http.StatusInternalServerError, "INTERNAL_SERVER_ERROR")
 		return
 	} else if found {
-		acquired, err := control.AcquireBotAPIWebhookLease(r.Context(), botID, webhookOwner, 30*time.Second)
+		acquired, err := acquireWebhookLeaseWaiting(r.Context(), control, botID, webhookOwner)
 		if err != nil {
 			writeAPIError(w, http.StatusInternalServerError, "INTERNAL_SERVER_ERROR")
 			return
@@ -1727,6 +1856,7 @@ func apiErrorDescription(err error) string {
 		"RESULT_TYPE_INVALID",
 		"MESSAGE_EMPTY",
 		"MESSAGE_TOO_LONG",
+		"MESSAGE_CONTENT_BLOCKED",
 		"RICH_MESSAGE_INVALID",
 		"RICH_MESSAGE_TOO_LONG",
 		"RICH_MESSAGE_DATE_INVALID",
@@ -1749,6 +1879,10 @@ func apiErrorDescription(err error) string {
 		"MEDIA_INVALID",
 		"USER_BOT_REQUIRED",
 		"QUERY_ID_INVALID",
+		"MESSAGE_THREAD_ID_INVALID",
+		"MESSAGE_HAS_NO_CAPTION",
+		"MESSAGE_AUTHOR_REQUIRED",
+		"ACTION_INVALID",
 		"MESSAGE_ID_INVALID",
 		"MESSAGE_NOT_MODIFIED",
 		"BOT_COMMAND_INVALID",
@@ -1760,6 +1894,9 @@ func apiErrorDescription(err error) string {
 		"WEBHOOK_NOT_IMPLEMENTED",
 		"MONTH_COUNT_INVALID",
 		"STAR_COUNT_INVALID",
+		"GIFT_NOT_AVAILABLE",
+		"GIFT_UPGRADE_UNAVAILABLE",
+		"STAR_GIFT_UNAVAILABLE",
 		"IDEMPOTENCY_KEY_INVALID",
 		"BALANCE_TOO_LOW",
 		"PREMIUM_GIFT_SELF_INVALID",
@@ -1777,11 +1914,6 @@ func apiErrorDescription(err error) string {
 		"PAYLOAD_INVALID",
 		"CHARGE_ID_INVALID",
 		"CHARGE_ID_NOT_FOUND",
-		"GIFT_ID_INVALID",
-		"GIFT_NOT_AVAILABLE",
-		"GIFT_UPGRADE_UNAVAILABLE",
-		"PREMIUM_ACCOUNT_REQUIRED",
-		"STAR_GIFT_UNAVAILABLE",
 	} {
 		if strings.Contains(text, marker) {
 			return marker

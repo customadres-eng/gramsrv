@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -503,7 +504,7 @@ WHERE target_user_id=$1 AND pts=$2 AND event_type='user_emoji_status'`, resaleBu
 		t.Fatalf("collectible invalidation outbox count=%d err=%v, want 1", clearOutboxCount, err)
 	}
 
-	// A second prepaid collectible makes craft chance exactly 1000‰. Success
+	// A second prepaid collectible contributes its configured craft chance. Success
 	// preserves the first aggregate as crafted and burns the other input. The
 	// fresh payment intent must create another gift even though buyer, owner and
 	// catalog gift are identical to the first purchase.
@@ -572,8 +573,8 @@ WHERE target_user_id=$1 AND pts=$2 AND event_type='user_emoji_status'`, resaleBu
 	// the server swaps that input to a crafted model. TDesktop applies the same
 	// first-slot guard before sending the RPC; keep the store authoritative for
 	// older clients and direct callers.
-	// 上链必须同时把 saved 聚合标为 exported：unique_star_gift_owner_guard
-	// 约束触发器要求 unique 行与聚合行一致，两次写在同一个显式事务里提交。
+	// Going on-chain must also mark the saved aggregate as exported: the unique_star_gift_owner_guard
+	// constraint trigger requires the unique row and the aggregate row to agree, so both writes commit in one explicit transaction.
 	addressed := "EQCraftBaseMustStayImmutable"
 	markAddressedTx, err := pool.Begin(ctx)
 	if err != nil {
@@ -827,6 +828,63 @@ can_resell_at,drop_original_details_stars,can_craft_at FROM peer_star_gifts WHER
 	completed, err := lifecycle.CompleteStarGiftWithdrawal(ctx, recorded.ProviderRequestID, now+152)
 	if err != nil || completed.Status != "completed" || completed.Gift.OwnerAddress == "" || completed.Gift.GiftAddress == "" {
 		t.Fatalf("complete local withdrawal = %+v err %v", completed, err)
+	}
+	// A TON transfer changes both the wallet projection and the profile host.
+	// The former profile must lose the gift until the new wallet owner proves
+	// ownership through @claim.
+	if _, err := pool.Exec(ctx, `UPDATE unique_star_gifts SET host_peer_type='user',host_peer_id=$2 WHERE id=$1`,
+		transferred.Unique.ID, owner.ID); err != nil {
+		t.Fatalf("stage claimed exported gift: %v", err)
+	}
+	claimStore := NewStarGiftClaimStore(pool)
+	newWallet := "0:" + strings.Repeat("ab", 32)
+	changed, err := claimStore.ReconcileOnChainOwner(ctx, transferred.Unique.ID, completed.Gift.GiftAddress,
+		completed.Gift.OwnerAddress, newWallet)
+	if err != nil || !changed {
+		t.Fatalf("reconcile TON owner = changed %v err %v", changed, err)
+	}
+	var reconciledWallet, reconciledHostType string
+	var reconciledHostID int64
+	if err := pool.QueryRow(ctx, `SELECT owner_address,host_peer_type,host_peer_id FROM unique_star_gifts WHERE id=$1`,
+		transferred.Unique.ID).Scan(&reconciledWallet, &reconciledHostType, &reconciledHostID); err != nil ||
+		reconciledWallet != newWallet || reconciledHostType != "user" || reconciledHostID != domain.GiftRelayerUserID {
+		t.Fatalf("reconciled TON owner = wallet %q host %s:%d err %v", reconciledWallet, reconciledHostType, reconciledHostID, err)
+	}
+	if changed, err := claimStore.ReconcileOnChainOwner(ctx, transferred.Unique.ID, completed.Gift.GiftAddress,
+		completed.Gift.OwnerAddress, newWallet); err != nil || changed {
+		t.Fatalf("stale TON owner CAS = changed %v err %v", changed, err)
+	}
+	// Once a collectible is on-chain, payments.transferStarGift must never move
+	// the stale server-side projection. Both the free RPC and the paid form end
+	// up in TransferStarGift, so this store-level guard covers every input alias.
+	if _, err := lifecycle.TransferStarGift(ctx, domain.StarGiftTransferRequest{
+		ActorUserID: owner.ID,
+		Ref:         withdrawalReq.Ref,
+		To:          domain.Peer{Type: domain.PeerTypeUser, ID: buyer.ID},
+		CommandKey:  "transfer-exported-" + suffix,
+		Date:        now + 153,
+	}); !errors.Is(err, domain.ErrStarGiftTransferUnavailable) {
+		t.Fatalf("transfer accepted exported gift: %v", err)
+	}
+	// A non-empty item address alone must also fail closed if a repair leaves
+	// the other export projections temporarily live. The deferred aggregate
+	// guard rejects the transient staging itself, so a transfer can never
+	// observe a live saved copy of an addressed collectible.
+	if _, err := pool.Exec(ctx, `UPDATE peer_star_gifts SET lifecycle_status='active' WHERE id=$1`, transferred.Saved.ID); err == nil {
+		t.Fatalf("staging a live saved aggregate under an addressed item was allowed")
+	}
+	if _, err := pool.Exec(ctx, `UPDATE unique_star_gifts SET owner_peer_type='user',owner_peer_id=$2,owner_address='' WHERE id=$1`,
+		transferred.Unique.ID, owner.ID); err == nil {
+		t.Fatalf("staging an addressed item under a non-exported aggregate was allowed")
+	}
+	if _, err := lifecycle.TransferStarGift(ctx, domain.StarGiftTransferRequest{
+		ActorUserID: owner.ID,
+		Ref:         withdrawalReq.Ref,
+		To:          domain.Peer{Type: domain.PeerTypeUser, ID: buyer.ID},
+		CommandKey:  "transfer-addressed-" + suffix,
+		Date:        now + 154,
+	}); !errors.Is(err, domain.ErrStarGiftTransferUnavailable) {
+		t.Fatalf("transfer accepted gift_address-only collectible: %v", err)
 	}
 
 	// Auction winner reservation is consumed; the unreachable lower bid is
@@ -1743,8 +1801,7 @@ func issueLifecyclePurchaseForm(t *testing.T, ctx context.Context, lifecycle *St
 	}
 	issued, err := lifecycle.IssueStarGiftPurchaseForm(ctx, domain.StarGiftPurchaseForm{
 		BuyerUserID: req.BuyerUserID, To: req.To, GiftID: req.GiftID, RevisionID: req.RevisionID,
-		IncludeUpgrade: req.IncludeUpgrade, HideName: req.HideName, Message: req.Message,
-		MessageEntities: req.MessageEntities, ChargeStars: req.ChargeStars,
+		IncludeUpgrade: req.IncludeUpgrade, HideName: req.HideName, Message: req.Message, ChargeStars: req.ChargeStars,
 		IssuedAt: req.Date, ExpiresAt: req.Date + 600,
 	})
 	if err != nil {
@@ -1978,13 +2035,14 @@ WHERE sender_user_id=$1 AND id=$2`, messageSenderID, privateMessageID, hash); er
 	}
 }
 
-// TestStarGiftResaleFloorIgnoresTrollListingsPostgres pins the troll-proof
-// resale floor: one overpriced listing set far above the gift's base price must
-// not become the enforced minimum for everybody else. The floor stays the
-// cheapest live listing of the gift type, ignoring listings priced above
-// StarGiftResaleFloorMultiple x the active revision's base stars — so a single
-// ~600 XTR gift listed at 35000 XTR no longer locks the market, while genuine
-// premiums within the multiple still push the floor up.
+// TestStarGiftResaleFloorIgnoresTrollListingsPostgres pins the resale floor.
+// The enforced minimum is flat, domain.MinStarGiftResaleStars, the value the
+// server advertises as stars_stargift_resale_amount_min: a floor derived from
+// the cheapest live listing only ever ratchets up and kept sellers, the lister
+// themself included, from pricing below it. resell_min_stars and the value
+// info floor stay a display of the cheapest live listing, ignoring listings
+// priced above StarGiftResaleFloorMultiple x the active revision's base stars,
+// so a single ~600 XTR gift listed at 35000 XTR does not distort it.
 func TestStarGiftResaleFloorIgnoresTrollListingsPostgres(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -2118,14 +2176,40 @@ func TestStarGiftResaleFloorIgnoresTrollListingsPostgres(t *testing.T) {
 		t.Fatalf("legit value floor = %d, want 3000", floor)
 	}
 
-	// A listing even further from the true market still cannot undercut the real
-	// market floor — the dynamic minimum keeps protecting against crash-downs.
+	// The cheapest listing is not an enforced minimum: the seller may lower
+	// their own price below it, and the displayed floor follows.
 	if _, err := lifecycle.SetStarGiftListing(ctx, domain.StarGiftListingRequest{
 		ActorUserID: legit.ID,
 		Ref:         legitRef,
 		Amount:      &domain.StarGiftAmount{Currency: domain.StarGiftCurrencyStars, Amount: 2500}, Date: now + 13,
+	}); err != nil {
+		t.Fatalf("undercut below the cheapest listing: %v", err)
+	}
+	if floor := readFloor(); floor != 2500 {
+		t.Fatalf("floor after undercut = %d, want 2500", floor)
+	}
+
+	// The flat minimum is the only enforced floor: one Star below it is refused
+	// and leaves the listing unchanged, the minimum itself is accepted.
+	if _, err := lifecycle.SetStarGiftListing(ctx, domain.StarGiftListingRequest{
+		ActorUserID: legit.ID,
+		Ref:         legitRef,
+		Amount:      &domain.StarGiftAmount{Currency: domain.StarGiftCurrencyStars, Amount: domain.MinStarGiftResaleStars - 1}, Date: now + 14,
 	}); err == nil || !errors.Is(err, domain.ErrStarGiftResaleUnavailable) {
-		t.Fatalf("undercut below the real floor = %v, want ErrStarGiftResaleUnavailable", err)
+		t.Fatalf("listing below the flat minimum = %v, want ErrStarGiftResaleUnavailable", err)
+	}
+	if floor := readFloor(); floor != 2500 {
+		t.Fatalf("floor after a refused listing = %d, want 2500", floor)
+	}
+	if _, err := lifecycle.SetStarGiftListing(ctx, domain.StarGiftListingRequest{
+		ActorUserID: legit.ID,
+		Ref:         legitRef,
+		Amount:      &domain.StarGiftAmount{Currency: domain.StarGiftCurrencyStars, Amount: domain.MinStarGiftResaleStars}, Date: now + 15,
+	}); err != nil {
+		t.Fatalf("listing at the flat minimum: %v", err)
+	}
+	if floor := readValueFloor(legitUnique.ID); floor != domain.MinStarGiftResaleStars {
+		t.Fatalf("value floor at the flat minimum = %d, want %d", floor, domain.MinStarGiftResaleStars)
 	}
 }
 

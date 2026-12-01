@@ -22,15 +22,18 @@ import (
 	"unicode/utf8"
 
 	"telesrv/internal/app/giftpack"
+	nameauctionapp "telesrv/internal/app/nameauction"
 	"telesrv/internal/domain"
 	"telesrv/internal/officialgifts"
 )
 
 const (
 	ActionSetAccountFrozen        = "account.set_frozen"
+	ActionDeleteAccount           = "account.delete"
 	ActionGrantPremium            = "account.grant_premium"
 	ActionRefundPremium           = "account.refund_premium"
 	ActionUpsertPremiumPlan       = "premium.plan.upsert"
+	ActionUpdateDonationChain     = "donations.update_chain"
 	ActionGrantStars              = "account.grant_stars"
 	ActionGrantStarsAll           = "account.grant_stars_all"
 	ActionDebitStars              = "account.debit_stars"
@@ -54,6 +57,7 @@ const (
 	ActionRevokeSessions          = "account.revoke_sessions"
 	ActionDeletePrivateMessages   = "messages.delete_private_messages"
 	ActionDeletePrivateHistory    = "messages.delete_private_history"
+	ActionPurgeStorageOrphans     = "storage.purge_orphans"
 	ActionImportStarGift          = "gifts.import"
 	ActionImportGiftPack          = "gifts.pack.import"
 	ActionImportOfficialStarGift  = "gifts.official.import"
@@ -107,9 +111,14 @@ const (
 	ActionUpsertVerificationIcon    = "botverification.upsert_icon"
 	ActionSetVerificationIconActive = "botverification.set_icon_active"
 	ActionRevokeCustomVerification  = "botverification.revoke_mark"
+	ActionGrantBotVerificationMark  = "botverification.grant_mark"
 	ActionApproveBotVerification    = "botverification.approve"
 	ActionRejectBotVerification     = "botverification.reject"
 	ActionRevokeBotVerification     = "botverification.revoke_request"
+	// Shop prices (see itemprices.go): the per-product override rows and the
+	// shop-wide stars rate the bot bills star purchases at.
+	ActionUpdateItemPrice = "prices.update_item"
+	ActionSetStarsRate    = "prices.set_stars_rate"
 
 	maxCommandIDLength       = 128
 	maxActorLength           = 128
@@ -259,9 +268,9 @@ type UserLookup interface {
 type StarsService interface {
 	Credit(ctx context.Context, userID, amount int64, reason domain.StarsTransactionReason, peer domain.Peer, title, desc string) (domain.StarsBalance, error)
 	Debit(ctx context.Context, userID, amount int64, reason domain.StarsTransactionReason, peer domain.Peer, title, desc string) (domain.StarsBalance, error)
-	// CountStarsAllUsers 返回批量贷记的候选真实用户数（dry-run 预览用）。
+	// CountStarsAllUsers returns the number of real-user candidates for the bulk credit (used by the dry-run preview).
 	CountStarsAllUsers(ctx context.Context) (int64, error)
-	// GrantStarsAll 给所有真实用户批量贷记 amount，返回受影响账号数。
+	// GrantStarsAll bulk-credits amount to all real users and returns the number of affected accounts.
 	GrantStarsAll(ctx context.Context, amount int64, title, desc string) (int64, error)
 }
 
@@ -297,6 +306,20 @@ type AccountFreezeNotifier interface {
 	NotifyAccountFreezeChanged(ctx context.Context, freeze domain.AccountFreeze) error
 }
 
+// AccountDeletionService is the same account lifecycle boundary the moderation
+// executor drives: one transaction writes the tombstone, retires the username,
+// returns NFT usernames to storage and deactivates the avatar.
+type AccountDeletionService interface {
+	ExecuteAccountDeletion(ctx context.Context, userID int64, source domain.AccountDeletionSource, reason string, now time.Time) (domain.AccountDeletionResult, error)
+}
+
+// AccountDeletionNotifier finishes an operator-driven deletion the same way the
+// moderation path does: revoke the live sessions the tombstone invalidated and
+// drop the projection caches that still describe the old account.
+type AccountDeletionNotifier interface {
+	NotifyModerationAccountDeletion(ctx context.Context, result domain.AccountDeletionResult)
+}
+
 type ChannelsService interface {
 	GetChannelByID(ctx context.Context, channelID int64) (domain.Channel, error)
 	SetVerified(ctx context.Context, channelID int64, verified bool) (domain.Channel, error)
@@ -317,6 +340,16 @@ type MessagesService interface {
 	GetHistory(ctx context.Context, userID int64, filter domain.MessageFilter) (domain.MessageList, error)
 	DeleteMessages(ctx context.Context, userID int64, req domain.DeleteMessagesRequest) (domain.DeleteMessagesResult, error)
 	DeleteHistory(ctx context.Context, userID int64, req domain.DeleteHistoryRequest) (domain.DeleteMessagesResult, error)
+}
+
+// DonationsService is the operator-facing slice of crypto donations
+// (app/donations.Service satisfies it as-is): the write side of chain
+// config (RPC/WS endpoint, enabled flag, confirmation depth, price feed or
+// manual USD rate). Everything read-only -- wallet status, chain list,
+// deposit history -- is served straight out of Postgres by
+// cmd/telesrv-admin's own readStore, the same split premium plans use.
+type DonationsService interface {
+	UpdateChainConfig(ctx context.Context, upd domain.DonationChainConfigUpdate) (domain.DonationChain, error)
 }
 
 type GiftsService interface {
@@ -348,6 +381,23 @@ type AvatarResolver interface {
 	SetCurrentProfilePhotoKind(ctx context.Context, ownerType domain.PeerType, ownerID int64, kind domain.ProfilePhotoKind, photoID int64, date int) (domain.Photo, bool, error)
 }
 
+// StorageMaintenance reconciles the on-disk blob tree against file_blobs and
+// reclaims only objects with no reference. StorageOrphanReport is read-only;
+// PurgeStorageOrphans removes local disk bytes and never writes the database.
+type StorageMaintenance interface {
+	StorageOrphanReport(ctx context.Context, maxObjects int) (domain.StorageOrphanReport, error)
+	PurgeStorageOrphans(ctx context.Context, objectKeys []string, dryRun bool, batchSize int) (domain.PurgeStorageOrphansResult, error)
+}
+
+// PurgeStorageOrphansRequest is the storage.manage cleanup request. It embeds
+// CommandMeta so the purge lands in the audit log with an actor, reason and
+// dry-run flag.
+type PurgeStorageOrphansRequest struct {
+	CommandMeta
+	ObjectKeys []string `json:"object_keys"`
+	BatchSize  int      `json:"batch_size"`
+}
+
 // BotService creates bot accounts on behalf of the admin. It mirrors the
 // owner-scoped /newbot flow: a bot is a users row (is_bot=true) plus a bots row
 // owned by ownerUserID, and the returned token is shown once to the operator.
@@ -355,6 +405,12 @@ type BotService interface {
 	CreateBot(ctx context.Context, ownerUserID int64, name, username string) (domain.User, string, error)
 	DeleteBot(ctx context.Context, botUserID int64) (domain.User, error)
 	AdminExportBotToken(ctx context.Context, botUserID int64) (string, error)
+}
+
+// BotOwnerLister lists the bots a user owns, so an account freeze can cascade
+// to them (see SetAccountFrozen).
+type BotOwnerLister interface {
+	ListBotsByOwner(ctx context.Context, ownerUserID int64) ([]domain.BotProfile, error)
 }
 
 // EmojiService renders custom-emoji document animations for the admin emoji
@@ -417,6 +473,18 @@ type CollectibleUsernamesService interface {
 	Transfers(ctx context.Context, collectibleID int64, limit int) ([]domain.CollectibleUsernameTransfer, error)
 }
 
+// NameAuctionsService is the operator-facing slice of the collectible name
+// auction engine (usernames and +888 numbers). Auctions are held on the chain;
+// this only drives and inspects them.
+type NameAuctionsService interface {
+	Open(ctx context.Context, req nameauctionapp.OpenRequest) (domain.NameAuction, error)
+	Bid(ctx context.Context, auctionID int64, bidderAddress string, amount int64) (domain.NameAuction, error)
+	Settle(ctx context.Context, auctionID int64) (domain.NameAuction, error)
+	Info(ctx context.Context, auctionID int64) (domain.NameAuction, bool, error)
+	List(ctx context.Context, kind domain.NameAuctionKind, limit int) ([]domain.NameAuction, error)
+	Bids(ctx context.Context, auctionID int64, limit int) ([]domain.NameAuctionBid, error)
+}
+
 type CollectiblePhonesService interface {
 	MintCollectiblePhone(context.Context, domain.MintCollectiblePhoneRequest) (domain.CollectiblePhone, bool, error)
 	UpdateCollectiblePhonePrice(context.Context, domain.UpdateCollectiblePhonePriceRequest) (domain.CollectiblePhone, bool, error)
@@ -456,75 +524,97 @@ type GiftGranter interface {
 }
 
 type Dependencies struct {
-	Commands               CommandRepository
-	Restrictions           RestrictionStore
-	Auth                   AuthService
-	Revoker                AuthKeyRevoker
-	Users                  UsersService
-	UserLookup             UserLookup
-	Account                AccountService
-	Photos                 AvatarResolver
-	Stars                  StarsService
-	Premium                PremiumService
-	StarsNotifier          StarsNotifier
-	UserNotifier           UserNotifier
-	UserModerationNotifier UserModerationNotifier
-	FreezeNotifier         AccountFreezeNotifier
-	Channels               ChannelsService
-	ChannelNotifier        ChannelNotifier
-	Messages               MessagesService
-	Gifts                  GiftsService
-	GiftGranter            GiftGranter
-	OfficialGifts          OfficialGiftsSource
-	Bots                   BotService
-	Broadcast              BroadcastService
-	Emoji                  EmojiService
-	StickerSets            StickerSetsService
-	GifCatalog             GifCatalogService
-	Moderation             ModerationService
-	Usernames              CollectibleUsernamesService
-	CollectiblePhones      CollectiblePhonesService
-	Rating                 AccountRatingService
-	Verification           VerificationService
+	Commands                CommandRepository
+	Restrictions            RestrictionStore
+	Auth                    AuthService
+	Revoker                 AuthKeyRevoker
+	Users                   UsersService
+	UserLookup              UserLookup
+	Account                 AccountService
+	Photos                  AvatarResolver
+	Donations               DonationsService
+	Stars                   StarsService
+	Premium                 PremiumService
+	StarsNotifier           StarsNotifier
+	UserNotifier            UserNotifier
+	UserModerationNotifier  UserModerationNotifier
+	FreezeNotifier          AccountFreezeNotifier
+	AccountDeletion         AccountDeletionService
+	AccountDeletionNotifier AccountDeletionNotifier
+	Channels                ChannelsService
+	ChannelNotifier         ChannelNotifier
+	Messages                MessagesService
+	Gifts                   GiftsService
+	GiftGranter             GiftGranter
+	OfficialGifts           OfficialGiftsSource
+	Bots                    BotService
+	BotsOwned               BotOwnerLister
+	Broadcast               BroadcastService
+	Emoji                   EmojiService
+	StickerSets             StickerSetsService
+	GifCatalog              GifCatalogService
+	Moderation              ModerationService
+	Usernames               CollectibleUsernamesService
+	NameAuctions            NameAuctionsService
+	CollectiblePhones       CollectiblePhonesService
+	Rating                  AccountRatingService
+	Verification            VerificationService
 	// BotVerification is the third-party mechanism, wired separately from
 	// Verification: the two never read each other's state.
 	BotVerification BotVerificationService
-	Now             func() time.Time
+	ItemPrices      ItemPricesStore
+	UniqueGifts     UniqueGiftWalletStore
+	TonDNS          TonDNSResolver
+	UsernameWallets UsernameWalletLookup
+	// StorageMaintenance backs the read-only storage orphan report and the
+	// storage.manage purge. Nil hides both.
+	StorageMaintenance StorageMaintenance
+	Now                func() time.Time
 }
 
 type Service struct {
-	commands               CommandRepository
-	restrictions           RestrictionStore
-	auth                   AuthService
-	revoker                AuthKeyRevoker
-	users                  UsersService
-	userLookup             UserLookup
-	account                AccountService
-	photos                 AvatarResolver
-	stars                  StarsService
-	premium                PremiumService
-	starsNotifier          StarsNotifier
-	userNotifier           UserNotifier
-	userModerationNotifier UserModerationNotifier
-	freezeNotifier         AccountFreezeNotifier
-	channels               ChannelsService
-	channelNotifier        ChannelNotifier
-	messages               MessagesService
-	gifts                  GiftsService
-	giftGranter            GiftGranter
-	officialGifts          OfficialGiftsSource
-	bots                   BotService
-	broadcast              BroadcastService
-	emoji                  EmojiService
-	stickerSets            StickerSetsService
-	gifCatalog             GifCatalogService
-	moderation             ModerationService
-	usernames              CollectibleUsernamesService
-	collectiblePhones      CollectiblePhonesService
-	rating                 AccountRatingService
-	verification           VerificationService
-	botVerification        BotVerificationService
-	now                    func() time.Time
+	commands                CommandRepository
+	restrictions            RestrictionStore
+	auth                    AuthService
+	revoker                 AuthKeyRevoker
+	users                   UsersService
+	userLookup              UserLookup
+	account                 AccountService
+	photos                  AvatarResolver
+	donations               DonationsService
+	stars                   StarsService
+	premium                 PremiumService
+	starsNotifier           StarsNotifier
+	userNotifier            UserNotifier
+	userModerationNotifier  UserModerationNotifier
+	freezeNotifier          AccountFreezeNotifier
+	accountDeletion         AccountDeletionService
+	accountDeletionNotifier AccountDeletionNotifier
+	channels                ChannelsService
+	channelNotifier         ChannelNotifier
+	messages                MessagesService
+	gifts                   GiftsService
+	giftGranter             GiftGranter
+	officialGifts           OfficialGiftsSource
+	bots                    BotService
+	botsOwned               BotOwnerLister
+	broadcast               BroadcastService
+	emoji                   EmojiService
+	stickerSets             StickerSetsService
+	gifCatalog              GifCatalogService
+	moderation              ModerationService
+	usernames               CollectibleUsernamesService
+	nameAuctions            NameAuctionsService
+	collectiblePhones       CollectiblePhonesService
+	rating                  AccountRatingService
+	verification            VerificationService
+	botVerification         BotVerificationService
+	itemPrices              ItemPricesStore
+	uniqueGifts             UniqueGiftWalletStore
+	tonDNS                  TonDNSResolver
+	usernameWallets         UsernameWalletLookup
+	storageMaintenance      StorageMaintenance
+	now                     func() time.Time
 }
 
 func NewService(deps Dependencies) *Service {
@@ -557,6 +647,9 @@ func (s *Service) Configure(deps Dependencies) *Service {
 	if deps.Photos != nil {
 		s.photos = deps.Photos
 	}
+	if deps.Donations != nil {
+		s.donations = deps.Donations
+	}
 	if deps.Stars != nil {
 		s.stars = deps.Stars
 	}
@@ -574,6 +667,12 @@ func (s *Service) Configure(deps Dependencies) *Service {
 	}
 	if deps.FreezeNotifier != nil {
 		s.freezeNotifier = deps.FreezeNotifier
+	}
+	if deps.AccountDeletion != nil {
+		s.accountDeletion = deps.AccountDeletion
+	}
+	if deps.AccountDeletionNotifier != nil {
+		s.accountDeletionNotifier = deps.AccountDeletionNotifier
 	}
 	if deps.Channels != nil {
 		s.channels = deps.Channels
@@ -596,6 +695,9 @@ func (s *Service) Configure(deps Dependencies) *Service {
 	if deps.Bots != nil {
 		s.bots = deps.Bots
 	}
+	if deps.BotsOwned != nil {
+		s.botsOwned = deps.BotsOwned
+	}
 	if deps.Broadcast != nil {
 		s.broadcast = deps.Broadcast
 	}
@@ -614,6 +716,9 @@ func (s *Service) Configure(deps Dependencies) *Service {
 	if deps.Usernames != nil {
 		s.usernames = deps.Usernames
 	}
+	if deps.NameAuctions != nil {
+		s.nameAuctions = deps.NameAuctions
+	}
 	if deps.CollectiblePhones != nil {
 		s.collectiblePhones = deps.CollectiblePhones
 	}
@@ -626,6 +731,21 @@ func (s *Service) Configure(deps Dependencies) *Service {
 	if deps.BotVerification != nil {
 		s.botVerification = deps.BotVerification
 	}
+	if deps.ItemPrices != nil {
+		s.itemPrices = deps.ItemPrices
+	}
+	if deps.UniqueGifts != nil {
+		s.uniqueGifts = deps.UniqueGifts
+	}
+	if deps.TonDNS != nil {
+		s.tonDNS = deps.TonDNS
+	}
+	if deps.UsernameWallets != nil {
+		s.usernameWallets = deps.UsernameWallets
+	}
+	if deps.StorageMaintenance != nil {
+		s.storageMaintenance = deps.StorageMaintenance
+	}
 	if deps.Now != nil {
 		s.now = deps.Now
 	}
@@ -633,6 +753,66 @@ func (s *Service) Configure(deps Dependencies) *Service {
 		s.now = time.Now
 	}
 	return s
+}
+
+// StorageOrphans reports the on-disk blob objects with no file_blobs reference.
+// Read-only. When the media store or blob backend cannot enumerate objects the
+// report comes back with Supported false rather than as an error.
+func (s *Service) StorageOrphans(ctx context.Context) (domain.StorageOrphanReport, error) {
+	if s == nil || s.storageMaintenance == nil {
+		return domain.StorageOrphanReport{}, fmt.Errorf("storage maintenance dependency is not configured")
+	}
+	return s.storageMaintenance.StorageOrphanReport(ctx, storageOrphanListLimit)
+}
+
+// storageOrphanListLimit bounds the on-disk keys returned to the panel; the
+// counts in the report always describe the full scan.
+const storageOrphanListLimit = 500
+
+// PurgeStorageOrphans reclaims on-disk blob objects with no file_blobs
+// reference. It is destructive (disk bytes only; the database is never written)
+// and is recorded through runCommand so every batch lands in the audit log with
+// an actor, reason and dry-run flag.
+func (s *Service) PurgeStorageOrphans(ctx context.Context, req PurgeStorageOrphansRequest) (CommandResult, error) {
+	if s == nil || s.storageMaintenance == nil {
+		return CommandResult{}, fmt.Errorf("storage maintenance dependency is not configured")
+	}
+	if len(req.ObjectKeys) == 0 {
+		return CommandResult{}, fmt.Errorf("no object keys were supplied")
+	}
+	keys := make([]string, 0, len(req.ObjectKeys))
+	for _, key := range req.ObjectKeys {
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		keys = append(keys, key)
+	}
+	if len(keys) == 0 {
+		return CommandResult{}, fmt.Errorf("no object keys were supplied")
+	}
+	req.ObjectKeys = keys
+	return s.runCommand(ctx, req.CommandMeta, ActionPurgeStorageOrphans, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		result, err := s.storageMaintenance.PurgeStorageOrphans(ctx, keys, req.DryRun, req.BatchSize)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		message := fmt.Sprintf("removed %d orphan object(s), freed %d bytes", result.Deleted, result.FreedBytes)
+		if req.DryRun {
+			message = fmt.Sprintf("dry run: would remove %d orphan object(s), freeing %d bytes", result.Deleted, result.FreedBytes)
+		}
+		return CommandResult{
+			Message: message,
+			Details: map[string]any{
+				"requested":    result.Requested,
+				"deleted":      result.Deleted,
+				"skipped":      result.Skipped,
+				"failed":       result.Failed,
+				"freed_bytes":  result.FreedBytes,
+				"deleted_keys": result.DeletedKeys,
+			},
+		}, nil
+	})
 }
 
 func (s *Service) ModerationCases(ctx context.Context, filter domain.ModerationCaseFilter) ([]domain.ModerationCase, error) {
@@ -822,7 +1002,7 @@ type ImportStarGiftRequest struct {
 	PerUserTotal int `json:"per_user_total,omitempty"`
 
 	// Optional lifecycle authoring for the auction panel and scheduled-release
-	// ("отложенный дроп") surfaces. Zero values describe an ordinary gift.
+	// ("scheduled drop") surfaces. Zero values describe an ordinary gift.
 	// Validated by domain.StarGiftCatalogWrite.ValidateLifecycleAuthoring.
 	// For auctions Stars is the starting/minimum bid and AvailabilityTotal is
 	// the supply; AuctionRoundDuration is seconds (0 => engine default).
@@ -857,7 +1037,7 @@ type ImportOfficialStarGiftRequest struct {
 	SortOrder          int    `json:"sort_order"`
 	SupportOnly        bool   `json:"support_only,omitempty"`
 	IncludeCollectible bool   `json:"include_collectible"`
-	UpgradeStars       int64  `json:"upgrade_stars,omitempty"`
+	UpgradeStars       *int64 `json:"upgrade_stars,omitempty"`
 	SupplyTotal        int    `json:"supply_total,omitempty"`
 	SlugPrefix         string `json:"slug_prefix,omitempty"`
 	// ReleasedBy names the peer that originally released the imported gift,
@@ -943,6 +1123,11 @@ type SetAccountFrozenRequest struct {
 	AppealURL string    `json:"freeze_appeal_url,omitempty"`
 }
 
+type DeleteAccountRequest struct {
+	CommandMeta
+	UserID int64 `json:"user_id"`
+}
+
 type GrantPremiumRequest struct {
 	CommandMeta
 	UserID        int64 `json:"user_id"`
@@ -976,8 +1161,9 @@ type GrantStarsRequest struct {
 	Amount int64 `json:"amount"`
 }
 
-// GrantStarsAllRequest 是全量发星请求：给所有真实用户（非机器人、非系统账号）各贷记
-// Amount 颗星。无 user_id——目标由 store 层从 users 表一次性解析。
+// GrantStarsAllRequest is the grant-stars-to-all request: it credits Amount stars to every real
+// user (non-bot, non-system account). There is no user_id -- the targets are resolved at once by
+// the store layer from the users table.
 type GrantStarsAllRequest struct {
 	CommandMeta
 	Amount int64 `json:"amount"`
@@ -987,6 +1173,21 @@ type DebitStarsRequest struct {
 	CommandMeta
 	UserID int64 `json:"user_id"`
 	Amount int64 `json:"amount"`
+}
+
+// UpdateDonationChainRequest edits one crypto donation chain's
+// operator-editable settings. The wallet's mnemonic is never exposed or
+// touched here -- this only reaches RPC endpoint, enabled flag,
+// confirmation depth and pricing config.
+type UpdateDonationChainRequest struct {
+	CommandMeta
+	ChainKey              string `json:"chain_key"`
+	RPCURL                string `json:"rpc_url"`
+	WSURL                 string `json:"ws_url"`
+	Enabled               bool   `json:"enabled"`
+	ConfirmationsRequired int    `json:"confirmations_required"`
+	PriceFeedAddress      string `json:"price_feed_address"`
+	ManualUSDRateMicros   int64  `json:"manual_usd_rate_micros"`
 }
 
 type SetVerifiedRequest struct {
@@ -1552,7 +1753,132 @@ func (s *Service) SetAccountFrozen(ctx context.Context, req SetAccountFrozenRequ
 		if err := s.notifyAccountFreezeChanged(ctx, updated); err != nil {
 			details["notify_error"] = err.Error()
 		}
+		if n, cascadeErr := s.cascadeFreezeToOwnedBots(ctx, req, now); cascadeErr != nil {
+			details["bots_cascaded"] = n
+			details["bots_cascade_error"] = cascadeErr.Error()
+		} else if n > 0 {
+			details["bots_cascaded"] = n
+		}
 		return CommandResult{Message: "account freeze updated", Details: details}, nil
+	})
+}
+
+// cascadeFreezeReasonPrefix marks a freeze applied to a bot because its owner
+// was frozen, so unfreezing the owner lifts only that cascaded subset.
+const cascadeFreezeReasonPrefix = "owner frozen: "
+
+// cascadeFreezeToOwnedBots freezes (or, on unfreeze, releases) every bot owned
+// by req.UserID. It returns how many bot freezes changed, plus the first error
+// encountered so a partial cascade is not mistaken for success.
+func (s *Service) cascadeFreezeToOwnedBots(ctx context.Context, req SetAccountFrozenRequest, now time.Time) (int, error) {
+	if s == nil || s.botsOwned == nil || s.restrictions == nil || req.UserID <= 0 {
+		return 0, nil
+	}
+	bots, err := s.botsOwned.ListBotsByOwner(ctx, req.UserID)
+	if err != nil {
+		return 0, fmt.Errorf("list owned bots: %w", err)
+	}
+	prefix := fmt.Sprintf("%s%d:", cascadeFreezeReasonPrefix, req.UserID)
+	changed := 0
+	var firstErr error
+	recordErr := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	for _, bot := range bots {
+		if bot.BotUserID == 0 || bot.BotUserID == req.UserID {
+			continue
+		}
+		existing, found, err := s.restrictions.GetAccountFreeze(ctx, bot.BotUserID)
+		if err != nil {
+			recordErr(fmt.Errorf("read bot %d freeze: %w", bot.BotUserID, err))
+			continue
+		}
+		if req.Frozen {
+			next := domain.AccountFreeze{
+				UserID:    bot.BotUserID,
+				Frozen:    true,
+				Since:     now,
+				Until:     req.Until.UTC(),
+				AppealURL: strings.TrimSpace(req.AppealURL),
+				Reason:    prefix + " " + req.Reason,
+				Actor:     req.Actor,
+				CommandID: req.CommandID,
+			}
+			if found && existing.Frozen && !existing.Since.IsZero() && existing.Since.Before(now) {
+				next.Since = existing.Since
+			}
+			updated, err := s.restrictions.SetAccountFreeze(ctx, next)
+			if err != nil {
+				recordErr(fmt.Errorf("freeze bot %d: %w", bot.BotUserID, err))
+				continue
+			}
+			_ = s.notifyAccountFreezeChanged(ctx, updated)
+			changed++
+			continue
+		}
+		if found && existing.Frozen && strings.HasPrefix(existing.Reason, prefix) {
+			updated, err := s.restrictions.SetAccountFreeze(ctx, domain.AccountFreeze{
+				UserID:    bot.BotUserID,
+				Frozen:    false,
+				Actor:     req.Actor,
+				CommandID: req.CommandID,
+			})
+			if err != nil {
+				recordErr(fmt.Errorf("unfreeze bot %d: %w", bot.BotUserID, err))
+				continue
+			}
+			_ = s.notifyAccountFreezeChanged(ctx, updated)
+			changed++
+		}
+	}
+	return changed, firstErr
+}
+
+// DeleteAccount tombstones an account from the operator panel. The durable half
+// and the live-session half are one outcome, exactly like the moderation path:
+// refuse to commit the tombstone when this process cannot run the post-commit
+// half, otherwise an already-bound session keeps its cached user.
+func (s *Service) DeleteAccount(ctx context.Context, req DeleteAccountRequest) (CommandResult, error) {
+	if req.UserID <= 0 {
+		return CommandResult{}, fmt.Errorf("user_id is required")
+	}
+	if s == nil || s.accountDeletion == nil || s.accountDeletionNotifier == nil {
+		return CommandResult{}, fmt.Errorf("admin account deletion is not configured")
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionDeleteAccount, req.UserID, domain.Peer{}, req, func() (CommandResult, error) {
+		u, found, err := s.users.AdminUser(ctx, req.UserID)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		if !found {
+			return CommandResult{}, domain.ErrUserNotFound
+		}
+		details := map[string]any{
+			"previous_deleted": u.Deleted,
+			"username":         u.Username,
+			"would_change":     !u.Deleted,
+		}
+		if req.DryRun {
+			return CommandResult{Message: "dry-run completed", Details: details}, nil
+		}
+		reason := "admin account deletion"
+		if req.Reason != "" {
+			reason = "admin: " + req.Reason
+		}
+		result, err := s.accountDeletion.ExecuteAccountDeletion(
+			ctx, req.UserID, domain.AccountDeletionManual, reason, s.now().UTC())
+		if err != nil {
+			return CommandResult{}, err
+		}
+		details["deleted_at"] = result.User.DeletedAt
+		details["revoked_authorizations"] = len(result.RevokedAuthorizations)
+		details["vaulted_collectible_usernames"] = result.VaultedCollectibleUsernames
+		if result.Changed {
+			s.accountDeletionNotifier.NotifyModerationAccountDeletion(ctx, result)
+		}
+		return CommandResult{Message: "account deleted", Details: details}, nil
 	})
 }
 
@@ -1795,8 +2121,9 @@ func (s *Service) GrantStars(ctx context.Context, req GrantStarsRequest) (Comman
 	})
 }
 
-// GrantStarsAll 给所有真实用户批量贷记 Amount 颗星。dry-run 只统计候选数不动账；
-// 真实执行在单个事务内完成余额+流水，返回受影响账号数（不逐个通知客户端，量级太大）。
+// GrantStarsAll bulk-credits Amount stars to all real users. A dry run only counts the candidates
+// without moving funds; the actual execution completes balance + ledger in a single transaction and
+// returns the number of affected accounts (clients are not notified one by one -- the volume is too large).
 func (s *Service) GrantStarsAll(ctx context.Context, req GrantStarsAllRequest) (CommandResult, error) {
 	if req.Amount <= 0 || req.Amount > maxStarsGrant {
 		return CommandResult{}, fmt.Errorf("amount must be between 1 and %d", maxStarsGrant)
@@ -1820,6 +2147,31 @@ func (s *Service) GrantStarsAll(ctx context.Context, req GrantStarsAllRequest) (
 		}
 		details["users_credited"] = count
 		return CommandResult{Message: fmt.Sprintf("stars granted to all users: %d", count), Details: details}, nil
+	})
+}
+
+// UpdateDonationChain edits one crypto donation chain's RPC/WS endpoint,
+// enabled flag, confirmation depth and pricing config. Like UpsertPremiumPlan,
+// it never runs as a dry-run preview -- there is no user-facing side effect
+// to simulate, only server config a running watcher goroutine will pick up
+// on its next poll.
+func (s *Service) UpdateDonationChain(ctx context.Context, req UpdateDonationChainRequest) (CommandResult, error) {
+	if s == nil || s.donations == nil {
+		return CommandResult{}, fmt.Errorf("donations dependency is not configured")
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionUpdateDonationChain, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		chain, err := s.donations.UpdateChainConfig(ctx, domain.DonationChainConfigUpdate{
+			ChainKey: req.ChainKey, RPCURL: req.RPCURL, WSURL: req.WSURL,
+			ConfirmationsRequired: req.ConfirmationsRequired, PriceFeedAddress: req.PriceFeedAddress,
+			ManualUSDRateMicros: req.ManualUSDRateMicros, Enabled: req.Enabled,
+		})
+		if err != nil {
+			return CommandResult{}, err
+		}
+		return CommandResult{Message: "donation chain config saved", Details: map[string]any{
+			"chain_key": chain.Key, "enabled": chain.Enabled, "rpc_url": chain.RPCURL,
+			"confirmations_required": chain.ConfirmationsRequired, "manual_usd_rate_micros": chain.ManualUSDRateMicros,
+		}}, nil
 	})
 }
 
@@ -2040,7 +2392,7 @@ func (s *Service) GiveGift(ctx context.Context, req GiveGiftRequest) (CommandRes
 				if err != nil {
 					return CommandResult{}, err
 				}
-				if !ok || preview.UpgradeStars <= 0 {
+				if !ok || preview.UpgradeStars < 0 {
 					return CommandResult{}, fmt.Errorf("gift %d has no published collectible upgrade", req.GiftID)
 				}
 				if preview.Issued >= preview.SupplyTotal {
@@ -3895,8 +4247,12 @@ func (s *Service) ImportOfficialStarGift(ctx context.Context, req ImportOfficial
 	if req.ConvertStars < 0 || req.ConvertStars > req.Stars || len([]rune(req.Title)) > domain.MaxStarGiftTitleRunes {
 		return CommandResult{}, domain.ErrStarGiftInvalid
 	}
-	if req.UpgradeStars <= 0 {
-		req.UpgradeStars = bundle.Gift.UpgradeStars
+	upgradeStars := bundle.Gift.UpgradeStars
+	if req.UpgradeStars != nil {
+		upgradeStars = *req.UpgradeStars
+	}
+	if upgradeStars < 0 {
+		return CommandResult{}, domain.ErrStarGiftCollectibleInvalid
 	}
 	if req.SupplyTotal <= 0 {
 		req.SupplyTotal = bundle.Gift.AvailabilityTotal
@@ -3913,7 +4269,7 @@ func (s *Service) ImportOfficialStarGift(ctx context.Context, req ImportOfficial
 		req.SlugPrefix = "official-" + req.SourceGiftID
 	}
 
-	// Scheduled release ("отложенный дроп") for a snapshot gift. The snapshot's own
+	// Scheduled release ("scheduled drop") for a snapshot gift. The snapshot's own
 	// locked_until_date records Telegram's release window, which is normally long
 	// past by the time the gift is mirrored here, so it cannot serve as a local
 	// schedule. An operator-supplied time therefore wins, and must be in the future
@@ -3928,9 +4284,9 @@ func (s *Service) ImportOfficialStarGift(ctx context.Context, req ImportOfficial
 	}
 
 	// Auctions require finite inventory. For ordinary gifts, the base catalog is
-	// finite only when the operator sets a base limit ("Лимит подарков"): any
+	// finite only when the operator sets a base limit ("Gift limit"): any
 	// positive value makes the base gift a limited edition of that exact size.
-	// The collectible supply ("уникальный тираж") configures the pool alone and
+	// The collectible supply ("unique supply") configures the pool alone and
 	// must never turn a regular gift into a limited one.
 	limited, availabilityTotal := false, 0
 	if bundle.Gift.Auction {
@@ -4015,7 +4371,7 @@ func (s *Service) ImportOfficialStarGift(ctx context.Context, req ImportOfficial
 				RarityKind: rarityKind, RarityPermille: permille, SortOrder: index})
 			rarityCounts[string(rarityKind)]++
 		}
-		collectible = &domain.StarGiftCollectibleWrite{GiftID: req.GiftID, UpgradeStars: req.UpgradeStars,
+		collectible = &domain.StarGiftCollectibleWrite{GiftID: req.GiftID, UpgradeStars: upgradeStars,
 			SupplyTotal: req.SupplyTotal, SlugPrefix: req.SlugPrefix, Models: models, Patterns: patterns, Backdrops: backdrops,
 			Actor: req.Actor, CommandID: req.CommandID, OfficialGiftID: sourceID,
 			SourceManifestSHA256: append([]byte(nil), bundle.ManifestSHA256...)}
@@ -4134,7 +4490,8 @@ func officialRarity(value officialgifts.Rarity) (domain.StarGiftAttributeRarityK
 		return "", 0, domain.ErrStarGiftCollectibleInvalid
 	}
 	if kind == domain.StarGiftRarityPermille {
-		if value.Permille == nil || *value.Permille <= 0 || *value.Permille > 1000 {
+		// permille 0 is a valid weight (the attribute stays in the pool but is never drawn), matching the official snapshot.
+		if value.Permille == nil || *value.Permille < 0 || *value.Permille > 1000 {
 			return "", 0, domain.ErrStarGiftCollectibleInvalid
 		}
 		return kind, *value.Permille, nil
@@ -4152,7 +4509,13 @@ func (s *Service) PublishStarGiftCollectibles(ctx context.Context, req PublishSt
 	toAttributes := func(kind domain.StarGiftCollectibleAttributeKind, uploads []StarGiftCollectibleAnimationUpload) ([]domain.StarGiftCollectibleAttribute, error) {
 		attributes := make([]domain.StarGiftCollectibleAttribute, len(uploads))
 		for i := range uploads {
-			animation, err := s.gifts.PrepareAnimation(uploads[i].FileName, uploads[i].Data)
+			// Collectible pools are operator-authored, but their TGS files can
+			// legitimately contain Lottie expression fields (Telegram's own
+			// collectible assets use them).  Keep the same structural, dimension,
+			// frame-rate and external-asset validation while using the policy that
+			// preserves expressions; ordinary user/admin base-gift uploads remain on
+			// the stricter PrepareAnimation path.
+			animation, err := s.gifts.PrepareOfficialAnimation(uploads[i].FileName, uploads[i].Data)
 			if err != nil {
 				return nil, fmt.Errorf("prepare %s %q: %w", kind, uploads[i].Name, err)
 			}
@@ -4503,6 +4866,99 @@ func isSafeStickerPreviewImageType(value string) bool {
 	default:
 		return false
 	}
+}
+
+// maxLiveMediaBytes caps one live-review media read. A message can carry a
+// multi-GB document, so the read is bounded. The panel renders only photos as
+// an <img>; a document is a download link the operator has to click.
+const maxLiveMediaBytes = 16 << 20
+
+// ErrLiveMediaTooLarge reports a live-review media object above
+// maxLiveMediaBytes. LiveMedia returns it from a size probe, before reading the
+// object, so the caller can tell "too large" apart from "not found".
+var ErrLiveMediaTooLarge = errors.New("live media is larger than 16 MiB")
+
+// LiveMedia returns the bytes behind a media location key for the live review
+// console. The MIME type is sniffed from the bytes, never taken from the
+// uploader: raster images and playable video/audio keep their type, everything
+// else is reported as application/octet-stream so it can never execute as
+// active content on the panel origin.
+func (s *Service) LiveMedia(ctx context.Context, locationKey string) ([]byte, string, bool, error) {
+	if s == nil || s.photos == nil || locationKey == "" {
+		return nil, "", false, nil
+	}
+	if !safeLiveMediaKey(locationKey) {
+		return nil, "", false, nil
+	}
+	// Photos/documents store sized variants ("photo:<id>:x", "doc:<id>:m");
+	// try the bare key first, then the known suffixes. Each candidate is probed
+	// with a one-byte read, which reports the object's total size without
+	// reading its body, so an oversized object is rejected before any large
+	// read.
+	var key string
+	var total int64
+	for _, candidate := range []string{locationKey, locationKey + ":x", locationKey + ":m", locationKey + ":c", locationKey + ":a"} {
+		probe, ok, err := s.photos.GetFile(ctx, domain.FileDownloadRequest{LocationKey: candidate, Limit: 1})
+		if err != nil {
+			return nil, "", false, err
+		}
+		if ok {
+			key, total = candidate, probe.Total
+			break
+		}
+	}
+	if key == "" || total <= 0 {
+		return nil, "", false, nil
+	}
+	if total > maxLiveMediaBytes {
+		return nil, "", false, ErrLiveMediaTooLarge
+	}
+	chunk, found, err := s.photos.GetFile(ctx, domain.FileDownloadRequest{LocationKey: key, Limit: int(total)})
+	if err != nil {
+		return nil, "", false, err
+	}
+	if !found || chunk.Total != total || int64(len(chunk.Bytes)) != chunk.Total {
+		return nil, "", false, nil
+	}
+	detected := http.DetectContentType(chunk.Bytes)
+	switch {
+	case safeLiveMediaImageType(detected), safeLiveMediaPlaybackType(detected):
+		return chunk.Bytes, detected, true, nil
+	default:
+		return chunk.Bytes, "application/octet-stream", true, nil
+	}
+}
+
+// safeLiveMediaKey limits a media lookup to the known location-key namespaces
+// (photo/document/blob) and their characters, so the key can not be an
+// arbitrary path or a crafted value.
+func safeLiveMediaKey(key string) bool {
+	switch {
+	case strings.HasPrefix(key, "photo:"), strings.HasPrefix(key, "doc:"), strings.HasPrefix(key, "blob:"):
+	default:
+		return false
+	}
+	for _, r := range key {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == ':', r == '_', r == '-':
+		default:
+			return false
+		}
+	}
+	return len(key) <= 512
+}
+
+func safeLiveMediaImageType(value string) bool {
+	switch value {
+	case "image/webp", "image/png", "image/jpeg", "image/gif":
+		return true
+	default:
+		return false
+	}
+}
+
+func safeLiveMediaPlaybackType(value string) bool {
+	return value == "video/mp4" || strings.HasPrefix(value, "audio/")
 }
 
 func (s *Service) GifCatalog(ctx context.Context) ([]domain.GifCatalogEntry, error) {

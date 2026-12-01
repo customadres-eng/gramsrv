@@ -9,6 +9,10 @@ import (
 	"telesrv/internal/officialgifts"
 )
 
+// The official gift snapshot grows as Telegram adds new gifts; this lower bound only
+// identifies an empty or truncated snapshot, and does not pin any specific archive.
+const minOfficialSnapshotDocuments = 1000
+
 // This opt-in test is run by the official import audit. It validates every distinct base,
 // model and pattern document with the trusted official animation policy, including the
 // small set of Telegram-authored expression animations.
@@ -50,7 +54,15 @@ func TestConfiguredOfficialSnapshotAnimations(t *testing.T) {
 			validate(pattern.Document)
 		}
 	}
-	if len(seen) != 8333 {
-		t.Fatalf("validated %d documents, want 8333", len(seen))
+	// Every gift contributes at least its base document, so the lower bound is taken by
+	// gift count; an absolute lower bound then guards against a truncated snapshot. The old
+	// hard-coded 8333 was just the number for one specific archive; the official catalog
+	// changes with every addition, so it got tangled up with real animation validation failures.
+	if len(seen) < len(items) {
+		t.Fatalf("validated %d documents for %d gifts, want at least one per gift", len(seen), len(items))
 	}
+	if len(seen) < minOfficialSnapshotDocuments {
+		t.Fatalf("validated %d documents, want at least %d", len(seen), minOfficialSnapshotDocuments)
+	}
+	t.Logf("validated %d documents across %d gifts", len(seen), len(items))
 }

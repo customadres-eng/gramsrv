@@ -1698,8 +1698,6 @@ func TestPublishStarGiftCollectiblesRejectsUnsafeClientPreviewPool(t *testing.T)
 		}
 	}
 	tests := map[string]func(*PublishStarGiftCollectiblesRequest){
-		"single model":    func(req *PublishStarGiftCollectiblesRequest) { req.Models = req.Models[:1] },
-		"single pattern":  func(req *PublishStarGiftCollectiblesRequest) { req.Patterns = req.Patterns[:1] },
 		"single backdrop": func(req *PublishStarGiftCollectiblesRequest) { req.Backdrops = req.Backdrops[:1] },
 		"duplicate backdrop id": func(req *PublishStarGiftCollectiblesRequest) {
 			req.Backdrops[1].BackdropID = req.Backdrops[0].BackdropID
@@ -1714,6 +1712,44 @@ func TestPublishStarGiftCollectiblesRejectsUnsafeClientPreviewPool(t *testing.T)
 				t.Fatalf("err=%v, want ErrStarGiftCollectibleInvalid", err)
 			}
 		})
+	}
+}
+
+func TestPublishStarGiftCollectiblesAllowsDeterministicModelAndPattern(t *testing.T) {
+	req := PublishStarGiftCollectiblesRequest{
+		CommandMeta: CommandMeta{CommandID: "singleton-pool", Actor: "ops", Reason: "deterministic pool", DryRun: true},
+		GiftID:      11, UpgradeStars: 1, SupplyTotal: 100, SlugPrefix: "owl",
+		Models: []StarGiftCollectibleAnimationUpload{
+			{Name: "Owl Jumping Rope", RarityPermille: 1000, FileName: "owl-model.tgs", Data: []byte("model")},
+		},
+		Patterns: []StarGiftCollectibleAnimationUpload{
+			{Name: "Owl", RarityPermille: 1000, FileName: "owl-pattern.tgs", Data: []byte("pattern")},
+		},
+		Backdrops: []StarGiftCollectibleBackdropInput{
+			{Name: "Black", BackdropID: 1, RarityPermille: 500},
+			{Name: "Light Gray", BackdropID: 2, RarityPermille: 500},
+		},
+	}
+	svc := NewService(Dependencies{Commands: newMemoryCommandRepo(), Gifts: &fakeGiftsService{}, Now: fixedNow})
+	if _, err := svc.PublishStarGiftCollectibles(context.Background(), req); err != nil {
+		t.Fatalf("singleton collectible pool: %v", err)
+	}
+}
+
+// Official snapshots send permille=0 attributes for sold-out limited gifts, which the import must accept; a negative weight is still invalid.
+func TestOfficialRarityAcceptsZeroPermille(t *testing.T) {
+	zero := 0
+	kind, permille, err := officialRarity(officialgifts.Rarity{Kind: "permille", Permille: &zero})
+	if err != nil || kind != domain.StarGiftRarityPermille || permille != 0 {
+		t.Fatalf("zero permille = (%q, %d, %v)", kind, permille, err)
+	}
+	negative := -1
+	if _, _, err := officialRarity(officialgifts.Rarity{Kind: "permille", Permille: &negative}); err == nil {
+		t.Fatal("negative permille was accepted")
+	}
+	missing := officialgifts.Rarity{Kind: "permille"}
+	if _, _, err := officialRarity(missing); err == nil {
+		t.Fatal("missing permille was accepted")
 	}
 }
 
@@ -1763,7 +1799,7 @@ func TestImportOfficialStarGiftPreservesCraftedRarityAndPublishesBundle(t *testi
 		t.Fatalf("imported models=%+v backdrops=%+v", models, gifts.lastBundle.Collectible.Backdrops)
 	}
 	catalog := gifts.lastBundle.Catalog
-	// The collectible supply ("уникальный тираж") configures the pool alone and
+	// The collectible supply ("unique supply") configures the pool alone and
 	// never turns the base gift into a limited edition: without the explicit
 	// Limited flag the base catalog stays unlimited even when the snapshot and
 	// pool carry finite numbers. Sold-out, resale, and sale-date state still does
@@ -1781,6 +1817,21 @@ func TestImportOfficialStarGiftPreservesCraftedRarityAndPublishesBundle(t *testi
 		!bytes.Equal(catalog.SourceManifestSHA256, source.bundle.ManifestSHA256) {
 		t.Fatalf("official provenance was not preserved: %+v", catalog)
 	}
+	for _, price := range []int64{0, 40, -1} {
+		req.UpgradeStars = &price
+		req.CommandID = fmt.Sprintf("override-price-%d", price)
+		_, err := svc.ImportOfficialStarGift(context.Background(), req)
+		if price < 0 {
+			if err == nil {
+				t.Fatal("negative upgrade override accepted")
+			}
+			continue
+		}
+		if err != nil || gifts.lastBundle.Collectible.UpgradeStars != price {
+			t.Fatalf("explicit upgrade price=%d stored=%d err=%v", price, gifts.lastBundle.Collectible.UpgradeStars, err)
+		}
+	}
+
 }
 
 func TestImportOfficialStarGiftAvailabilityLimitSeedsBaseSupply(t *testing.T) {

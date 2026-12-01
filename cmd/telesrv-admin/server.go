@@ -55,6 +55,17 @@ func newServer(cfg uiConfig, read *readStore, hostStats *hoststats.Poller) (*ser
 
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
+	// The login page renders before any session exists, and it is the first
+	// thing an operator sees -- it showed the bundled reference logo while the
+	// sidebar, one click later, showed their own uploaded icon. This is the one
+	// deliberately unauthenticated route in the panel.
+	//
+	// What it exposes is a brand mark and nothing else: no name, no
+	// description, no status, no counts. It is the same picture the login form
+	// is already asking the browser to render, so serving it publicly discloses
+	// nothing that was not on screen. It answers 404 when no icon is
+	// configured and the client falls back to the static /logo.png.
+	mux.HandleFunc("GET /api/public/icon", s.handlePublicServerIconAPI)
 	mux.HandleFunc("POST /api/login", s.handleAPILogin)
 	// Logout goes through the same gate as every other mutating route: a forced
 	// logout is a state change, and an invalid session is cleared by the gate
@@ -77,6 +88,7 @@ func (s *server) routes() http.Handler {
 	mux.Handle("GET /api/audit-logs", s.scopedRoute(permissionAuditRead, http.HandlerFunc(s.handleAuditLogsAPI)))
 
 	mux.Handle("GET /api/dashboard", s.scopedRoute(permissionDashboardRead, http.HandlerFunc(s.handleDashboardAPI)))
+	mux.Handle("GET /api/stats", s.scopedRoute(permissionDashboardRead, http.HandlerFunc(s.handleStatsAPI)))
 	mux.Handle("GET /api/accounts", s.scopedRoute(permissionAccountsRead, http.HandlerFunc(s.handleAccountsAPI)))
 	mux.Handle("GET /api/accounts/shared-devices", s.scopedRoute(permissionAccountsRead, http.HandlerFunc(s.handleSharedDeviceGroupsAPI)))
 	mux.Handle("GET /api/accounts/{id}", s.scopedRoute(permissionAccountsRead, http.HandlerFunc(s.handleAccountDetailAPI)))
@@ -99,23 +111,39 @@ func (s *server) routes() http.Handler {
 	mux.Handle("GET /api/messages/detail", s.scopedRoute(permissionMessagesRead, http.HandlerFunc(s.handleMessageDetailAPI)))
 	mux.Handle("GET /api/messages/groups", s.scopedRoute(permissionMessagesRead, http.HandlerFunc(s.handleGroupMessagesAPI)))
 	mux.Handle("GET /api/messages/groups/detail", s.scopedRoute(permissionMessagesRead, http.HandlerFunc(s.handleGroupMessageDetailAPI)))
+	mux.Handle("GET /api/live/chats", s.scopedRoute(permissionMessagesRead, http.HandlerFunc(s.handleLiveChatsAPI)))
+	mux.Handle("GET /api/live/peers", s.scopedRoute(permissionMessagesRead, http.HandlerFunc(s.handleLivePeersAPI)))
+	mux.Handle("GET /api/live/media", s.scopedRoute(permissionMessagesRead, http.HandlerFunc(s.handleLiveMediaAPI)))
 	mux.Handle("GET /api/gifts", s.scopedRoute(permissionGiftsRead, http.HandlerFunc(s.handleStarGiftsAPI)))
 	mux.Handle("GET /api/auctions", s.scopedRoute(permissionGiftsRead, http.HandlerFunc(s.handleStarGiftAuctionsAPI)))
 	mux.Handle("GET /api/official-gifts", s.scopedRoute(permissionGiftsRead, http.HandlerFunc(s.handleOfficialStarGiftsAPI)))
 	mux.Handle("GET /api/official-gifts/{id}/animation", s.scopedRoute(permissionGiftsRead, http.HandlerFunc(s.handleOfficialStarGiftAnimationAPI)))
 	mux.Handle("GET /api/gifts/{id}/animation", s.scopedRoute(permissionGiftsRead, http.HandlerFunc(s.handleStarGiftAnimationAPI)))
 	mux.Handle("GET /api/gifts/{id}/collectibles", s.scopedRoute(permissionGiftsRead, http.HandlerFunc(s.handleStarGiftCollectiblesAPI)))
+	mux.Handle("GET /api/gifts/{id}/attributes", s.scopedRoute(permissionGiftsRead, http.HandlerFunc(s.handleGiftAttributesAPI)))
 	mux.Handle("GET /api/gifts/{id}/collectibles/{kind}/{attribute_id}/animation", s.scopedRoute(permissionGiftsRead, http.HandlerFunc(s.handleStarGiftCollectibleAnimationAPI)))
 	mux.Handle("GET /api/collectible-usernames", s.scopedRoute(permissionUsernamesRead, http.HandlerFunc(s.handleCollectibleUsernamesAPI)))
 	mux.Handle("GET /api/collectible-usernames/{id}", s.scopedRoute(permissionUsernamesRead, http.HandlerFunc(s.handleCollectibleUsernameDetailAPI)))
 	mux.Handle("GET /api/collectible-phones", s.scopedRoute(permissionPhonesRead, http.HandlerFunc(s.handleCollectiblePhonesAPI)))
 	mux.Handle("GET /api/collectible-phones/{id}", s.scopedRoute(permissionPhonesRead, http.HandlerFunc(s.handleCollectiblePhoneDetailAPI)))
+	mux.Handle("GET /api/name-auctions", s.scopedRoute(permissionUsernamesRead, http.HandlerFunc(s.handleNameAuctionsAPI)))
+	mux.Handle("GET /api/name-auctions/{id}/bids", s.scopedRoute(permissionUsernamesRead, http.HandlerFunc(s.handleNameAuctionBidsAPI)))
+	mux.Handle("POST /api/name-auctions/open", s.scopedRoute(permissionUsernamesManage, http.HandlerFunc(s.handleOpenNameAuctionAPI)))
+	mux.Handle("POST /api/name-auctions/bid", s.scopedRoute(permissionUsernamesManage, http.HandlerFunc(s.handleBidNameAuctionAPI)))
+	mux.Handle("POST /api/name-auctions/settle", s.scopedRoute(permissionUsernamesManage, http.HandlerFunc(s.handleSettleNameAuctionAPI)))
 	mux.Handle("GET /api/nft-gifts", s.scopedRoute(permissionGiftsRead, http.HandlerFunc(s.handleNftGiftsAPI)))
 	mux.Handle("GET /api/account-ratings", s.scopedRoute(permissionRatingsRead, http.HandlerFunc(s.handleAccountRatingsAPI)))
 	mux.Handle("GET /api/account-ratings/{user_id}", s.scopedRoute(permissionRatingsRead, http.HandlerFunc(s.handleAccountRatingDetailAPI)))
 	mux.Handle("GET /api/stars/top", s.scopedRoute(permissionStarsRead, http.HandlerFunc(s.handleStarsTopAPI)))
 	mux.Handle("GET /api/stars/ledger/{user_id}", s.scopedRoute(permissionStarsRead, http.HandlerFunc(s.handleStarsLedgerAPI)))
 	mux.Handle("GET /api/storage/stats", s.scopedRoute(permissionStorageRead, http.HandlerFunc(s.handleStorageStatsAPI)))
+	mux.Handle("GET /api/storage/objects", s.scopedRoute(permissionStorageRead, http.HandlerFunc(s.handleStorageObjectsAPI)))
+	mux.Handle("GET /api/storage/orphans", s.scopedRoute(permissionStorageRead, http.HandlerFunc(s.handleStorageOrphansAPI)))
+	// Storage-scoped preview: the same live-media proxy as /api/live/media, but
+	// gated by storage.read so an operator with only storage rights (not
+	// messages.read) can open an object from the storage page.
+	mux.Handle("GET /api/storage/media", s.scopedRoute(permissionStorageRead, http.HandlerFunc(s.handleLiveMediaAPI)))
+	mux.Handle("POST /api/actions/purge-storage-orphans", s.scopedRoute(permissionStorageManage, http.HandlerFunc(s.handlePurgeStorageOrphansAPI)))
 	mux.Handle("GET /api/moderation/cases", s.scopedRoute(permissionModerationReview, http.HandlerFunc(s.handleModerationCasesAPI)))
 	mux.Handle("GET /api/moderation/cases/{id}", s.scopedRoute(permissionModerationReview, http.HandlerFunc(s.handleModerationCaseAPI)))
 	mux.Handle("GET /api/moderation/reports/{id}", s.scopedRoute(permissionModerationReview, http.HandlerFunc(s.handleModerationReportAPI)))
@@ -123,11 +151,23 @@ func (s *server) routes() http.Handler {
 	mux.Handle("POST /api/moderation/cases/{id}/decide", s.scopedRoute(permissionModerationReview, http.HandlerFunc(s.handleDecideModerationCaseAPI)))
 	mux.Handle("POST /api/moderation/cases/{id}/appeals/{appeal_id}/review", s.scopedRoute(permissionModerationReview, http.HandlerFunc(s.handleReviewModerationAppealAPI)))
 	mux.Handle("POST /api/actions/set-frozen", s.scopedRoute(permissionAccountsManage, http.HandlerFunc(s.handleSetAccountFrozenAPI)))
+	mux.Handle("POST /api/actions/delete-account", s.scopedRoute(permissionAccountsManage, http.HandlerFunc(s.handleDeleteAccountAPI)))
 	mux.Handle("POST /api/actions/grant-premium", s.premiumManage(s.handleGrantPremiumAPI))
 	mux.Handle("POST /api/actions/upsert-premium-plan", s.premiumManage(s.handleUpsertPremiumPlanAPI))
 	mux.Handle("POST /api/actions/grant-stars", s.premiumManage(http.HandlerFunc(s.handleGrantStarsAPI)))
 	mux.Handle("POST /api/actions/grant-stars-all", s.premiumManage(http.HandlerFunc(s.handleGrantStarsAllAPI)))
 	mux.Handle("POST /api/actions/debit-stars", s.premiumManage(http.HandlerFunc(s.handleDebitStarsAPI)))
+	mux.Handle("GET /api/donations/wallet", s.scopedRoute(permissionDonationsManage, http.HandlerFunc(s.handleDonationWalletStatusAPI)))
+	mux.Handle("GET /api/donations/chains", s.scopedRoute(permissionDonationsManage, http.HandlerFunc(s.handleDonationChainsAPI)))
+	mux.Handle("GET /api/donations/deposits", s.scopedRoute(permissionDonationsManage, http.HandlerFunc(s.handleDonationDepositsAPI)))
+	mux.Handle("POST /api/actions/donation-chain-update", s.scopedRoute(permissionDonationsManage, http.HandlerFunc(s.handleUpdateDonationChainAPI)))
+	mux.Handle("GET /api/payments/providers", s.scopedRoute(permissionPaymentsManage, http.HandlerFunc(s.handlePaymentProvidersAPI)))
+	mux.Handle("GET /api/payments/intents", s.scopedRoute(permissionPaymentsManage, http.HandlerFunc(s.handlePaymentIntentsAPI)))
+	mux.Handle("POST /api/payments/reconcile", s.scopedRoute(permissionPaymentsManage, http.HandlerFunc(s.handlePaymentReconcileAPI)))
+	mux.Handle("POST /api/payments/intents/{token}/retry", s.scopedRoute(permissionPaymentsManage, http.HandlerFunc(s.handlePaymentIntentRetryAPI)))
+	mux.Handle("GET /api/item-prices", s.scopedRoute(permissionPricesManage, http.HandlerFunc(s.handleItemPricesAPI)))
+	mux.Handle("POST /api/actions/item-price-update", s.scopedRoute(permissionPricesManage, http.HandlerFunc(s.handleUpdateItemPriceAPI)))
+	mux.Handle("POST /api/actions/item-price-set-rate", s.scopedRoute(permissionPricesManage, http.HandlerFunc(s.handleSetStarsRateAPI)))
 	mux.Handle("POST /api/actions/set-verified", s.scopedRoute(permissionVerificationReview, http.HandlerFunc(s.handleSetVerifiedAPI)))
 	mux.Handle("POST /api/actions/set-account-flags", s.scopedRoute(permissionAccountsManage, http.HandlerFunc(s.handleSetUserFlagsAPI)))
 	mux.Handle("POST /api/actions/set-channel-flags", s.scopedRoute(permissionChannelsManage, http.HandlerFunc(s.handleSetChannelFlagsAPI)))
@@ -165,12 +205,14 @@ func (s *server) routes() http.Handler {
 	mux.Handle("POST /api/actions/delete-messages", s.scopedRoute(permissionMessagesManage, http.HandlerFunc(s.handleDeleteMessagesAPI)))
 	mux.Handle("POST /api/actions/delete-history", s.scopedRoute(permissionMessagesManage, http.HandlerFunc(s.handleDeleteHistoryAPI)))
 	mux.Handle("POST /api/actions/import-gift", s.scopedRoute(permissionGiftsManage, http.HandlerFunc(s.handleImportStarGiftAPI)))
+	mux.Handle("POST /api/actions/create-gift-auction", s.scopedRoute(permissionGiftsManage, http.HandlerFunc(s.handleCreateStarGiftAuctionAPI)))
 	mux.Handle("POST /api/actions/import-gift-pack", s.scopedRoute(permissionGiftsManage, http.HandlerFunc(s.handleImportGiftPackAPI)))
 	mux.Handle("POST /api/actions/import-official-gift", s.scopedRoute(permissionGiftsManage, http.HandlerFunc(s.handleImportOfficialStarGiftAPI)))
 	mux.Handle("POST /api/actions/publish-gift-collectibles", s.scopedRoute(permissionGiftsManage, http.HandlerFunc(s.handlePublishStarGiftCollectiblesAPI)))
 	mux.Handle("POST /api/actions/set-gift-enabled", s.scopedRoute(permissionGiftsManage, http.HandlerFunc(s.handleSetStarGiftEnabledAPI)))
 	mux.Handle("POST /api/actions/set-gift-sort-order", s.scopedRoute(permissionGiftsManage, http.HandlerFunc(s.handleSetStarGiftSortOrderAPI)))
 	mux.Handle("POST /api/actions/give-gift", s.scopedRoute(permissionGiftsManage, http.HandlerFunc(s.handleGiveGiftAPI)))
+	mux.Handle("POST /api/actions/set-nft-gift-wallet", s.scopedRoute(permissionGiftsManage, http.HandlerFunc(s.handleSetNftGiftWalletAPI)))
 	mux.Handle("POST /api/actions/mint-collectible-username", s.scopedRoute(permissionUsernamesManage, http.HandlerFunc(s.handleMintCollectibleUsernameAPI)))
 	mux.Handle("POST /api/actions/mint-collectible-phone", s.scopedRoute(permissionPhonesManage, http.HandlerFunc(s.handleMintCollectiblePhoneAPI)))
 	mux.Handle("POST /api/actions/update-collectible-phone-price", s.scopedRoute(permissionPhonesManage, http.HandlerFunc(s.handleUpdateCollectiblePhonePriceAPI)))
@@ -249,6 +291,82 @@ func (s *server) handleStorageStatsAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, stats)
+}
+
+// handleStorageObjectsAPI pages the read-only storage inventory. It is gated by
+// storage.read and never mutates anything; the destructive counterpart lives
+// behind storage.manage.
+func (s *server) handleStorageObjectsAPI(w http.ResponseWriter, r *http.Request) {
+	if s.read == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
+		return
+	}
+	query := r.URL.Query()
+	if _, ok := storageObjectOrderClause(query.Get("sort"), query.Get("order")); !ok {
+		writeAPIError(w, http.StatusBadRequest, "unsupported sort")
+		return
+	}
+	offset, _ := parseInt(query.Get("offset"))
+	limit, _ := parseInt(query.Get("limit"))
+	rows, hasMore, err := s.read.ListStorageObjects(r.Context(),
+		strings.TrimSpace(query.Get("backend")),
+		strings.TrimSpace(query.Get("mime")),
+		strings.TrimSpace(query.Get("query")),
+		query.Get("sort"), query.Get("order"), offset, limit)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if limit <= 0 {
+		limit = storageObjectDefaultLimit
+	}
+	if limit > storageObjectMaxLimit {
+		limit = storageObjectMaxLimit
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"limit":       limit,
+		"offset":      offset,
+		"rows":        rows,
+		"has_more":    hasMore,
+		"next_offset": offset + limit,
+	})
+}
+
+// handleStorageOrphansAPI proxies the read-only orphan report from the server,
+// which owns the blob bytes. Gated by storage.read.
+func (s *server) handleStorageOrphansAPI(w http.ResponseWriter, r *http.Request) {
+	s.proxyAdminJSONNoStore(w, r, "/v1/storage/orphans", 4<<20)
+}
+
+// purgeStorageOrphansAPIRequest mirrors the panel's action-envelope convention:
+// command_id/reason/confirm become the audit CommandMeta, and confirm=false is a
+// dry run.
+type purgeStorageOrphansAPIRequest struct {
+	CommandID  string   `json:"command_id"`
+	Reason     string   `json:"reason"`
+	Confirm    bool     `json:"confirm"`
+	ObjectKeys []string `json:"object_keys"`
+	BatchSize  int      `json:"batch_size"`
+}
+
+// handlePurgeStorageOrphansAPI forwards a storage.manage cleanup to the server.
+// The server re-checks every object against file_blobs immediately before it
+// deletes, and records the batch in the audit log.
+func (s *server) handlePurgeStorageOrphansAPI(w http.ResponseWriter, r *http.Request) {
+	var body purgeStorageOrphansAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
+	}
+	req := admin.PurgeStorageOrphansRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "purge-storage-orphans"),
+		ObjectKeys:  body.ObjectKeys,
+		BatchSize:   body.BatchSize,
+	}
+	result, err := s.callAdminAPI(r.Context(), "/v1/storage/purge", req)
+	writeCommandResultAPI(w, result, err)
 }
 
 func (s *server) handleDashboardAPI(w http.ResponseWriter, r *http.Request) {
@@ -419,7 +537,7 @@ func (s *server) handleStarGiftsAPI(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
 		return
 	}
-	rows, err := s.read.ListStarGifts(r.Context())
+	rows, err := s.read.ListStarGifts(r.Context(), r.URL.Query().Get("include_disabled") == "true")
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1611,6 +1729,26 @@ func (s *server) handleSetAccountFrozenAPI(w http.ResponseWriter, r *http.Reques
 	writeCommandResultAPI(w, result, err)
 }
 
+type deleteAccountAPIRequest struct {
+	CommandID string `json:"command_id"`
+	Reason    string `json:"reason"`
+	Confirm   bool   `json:"confirm"`
+	UserID    int64  `json:"user_id"`
+}
+
+func (s *server) handleDeleteAccountAPI(w http.ResponseWriter, r *http.Request) {
+	var body deleteAccountAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
+	}
+	req := admin.DeleteAccountRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "account.delete"),
+		UserID:      body.UserID,
+	}
+	result, err := s.callAdminAPI(r.Context(), "/v1/accounts/delete", req)
+	writeCommandResultAPI(w, result, err)
+}
+
 type grantPremiumAPIRequest struct {
 	CommandID string `json:"command_id"`
 	Reason    string `json:"reason"`
@@ -1662,7 +1800,8 @@ type grantStarsAllAPIRequest struct {
 	Amount    int64  `json:"amount"`
 }
 
-// handleGrantStarsAllAPI 给所有真实用户批量发星。无 user_id——目标由上游 store 解析。
+// handleGrantStarsAllAPI grants Stars to all real users in bulk. There is no
+// user_id -- the targets are resolved by the upstream store.
 func (s *server) handleGrantStarsAllAPI(w http.ResponseWriter, r *http.Request) {
 	var body grantStarsAllAPIRequest
 	if !decodeAction(w, r, &body) {
@@ -2224,7 +2363,7 @@ type importStarGiftAPIRequest struct {
 	PerUserTotal   int    `json:"per_user_total"`
 
 	// Optional lifecycle authoring for the auction panel and the scheduled
-	// release ("отложенный дроп"). Zero values describe an ordinary gift; the
+	// release ("delayed drop"). Zero values describe an ordinary gift; the
 	// admin service validates the combination before writing a revision.
 	Auction              bool   `json:"auction"`
 	AuctionSlug          string `json:"auction_slug"`
@@ -2348,7 +2487,7 @@ type importOfficialStarGiftAPIRequest struct {
 	SortOrder          int    `json:"sort_order"`
 	SupportOnly        bool   `json:"support_only,omitempty"`
 	IncludeCollectible bool   `json:"include_collectible"`
-	UpgradeStars       int64  `json:"upgrade_stars,string"`
+	UpgradeStars       *int64 `json:"upgrade_stars,string"`
 	SupplyTotal        int    `json:"supply_total"`
 	SlugPrefix         string `json:"slug_prefix"`
 	ReleasedBy         string `json:"released_by_peer"`
@@ -2417,7 +2556,9 @@ func (s *server) handlePublishStarGiftCollectiblesAPI(w http.ResponseWriter, r *
 		writeAPIError(w, http.StatusBadRequest, "invalid metadata: "+err.Error())
 		return
 	}
-	if len(body.Models)+len(body.Patterns) > 128 {
+	// Match the admin API/domain limit so large, valid collectible pools (for
+	// example a 164-model catalog) can be uploaded through the web panel too.
+	if len(body.Models)+len(body.Patterns) > domain.MaxStarGiftCollectibleAttributesPerKind {
 		writeAPIError(w, http.StatusBadRequest, "too many collectible animation files")
 		return
 	}
@@ -2542,6 +2683,34 @@ func (s *server) handleGiveGiftAPI(w http.ResponseWriter, r *http.Request) {
 		BackdropAttributeID: body.BackdropAttributeID,
 	}
 	result, err := s.callAdminAPI(r.Context(), "/v1/gifts/give", req)
+	writeCommandResultAPI(w, result, err)
+}
+
+type setNftGiftWalletAPIRequest struct {
+	CommandID     string    `json:"command_id"`
+	Reason        string    `json:"reason"`
+	Confirm       bool      `json:"confirm"`
+	Ref           string    `json:"ref"`
+	Clear         bool      `json:"clear"`
+	WalletName    string    `json:"wallet_name"`
+	WalletAddress string    `json:"wallet_address"`
+	HostUserID    flexInt64 `json:"host_user_id"`
+}
+
+func (s *server) handleSetNftGiftWalletAPI(w http.ResponseWriter, r *http.Request) {
+	var body setNftGiftWalletAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
+	}
+	req := admin.SetNftGiftWalletRequest{
+		CommandMeta:   s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "nft-wallet"),
+		Ref:           body.Ref,
+		Clear:         body.Clear,
+		WalletName:    body.WalletName,
+		WalletAddress: body.WalletAddress,
+		HostUserID:    body.HostUserID.Int64(),
+	}
+	result, err := s.callAdminAPI(r.Context(), "/v1/gifts/set-nft-wallet", req)
 	writeCommandResultAPI(w, result, err)
 }
 
@@ -3414,15 +3583,15 @@ func displayPhone(v string) string {
 
 func channelKind(ch ChannelRow) string {
 	if ch.Broadcast && !ch.Megagroup {
-		return "频道"
+		return "channel"
 	}
 	if ch.Megagroup {
 		if ch.Forum {
-			return "超级群/论坛"
+			return "supergroup/forum"
 		}
-		return "超级群"
+		return "supergroup"
 	}
-	return "频道/群"
+	return "channel/group"
 }
 
 func errString(err error) string {
@@ -3430,4 +3599,46 @@ func errString(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+type createStarGiftAuctionAPIRequest struct {
+	ReleasedBy           *string `json:"released_by_peer"`
+	UpgradeStars         *int64  `json:"upgrade_stars,string"`
+	PerUserTotal         *int    `json:"per_user_total"`
+	RequirePremium       *bool   `json:"require_premium"`
+	Birthday             *bool   `json:"birthday"`
+	SortOrder            int     `json:"sort_order"`
+	SourceSHA            string  `json:"source_sha256"`
+	CommandID            string  `json:"command_id"`
+	Reason               string  `json:"reason"`
+	Confirm              bool    `json:"confirm"`
+	SourceGiftID         int64   `json:"source_gift_id,string"`
+	SourceRevisionID     int64   `json:"source_revision_id,string"`
+	Title                string  `json:"title"`
+	Stars                int64   `json:"stars,string"`
+	ConvertStars         int64   `json:"convert_stars,string"`
+	Enabled              bool    `json:"enabled"`
+	SupportOnly          bool    `json:"support_only"`
+	AuctionSlug          string  `json:"auction_slug"`
+	AvailabilityTotal    int     `json:"availability_total"`
+	GiftsPerRound        int     `json:"gifts_per_round"`
+	AuctionStartDate     int     `json:"auction_start_date"`
+	AuctionRoundDuration int     `json:"auction_round_duration"`
+}
+
+func (s *server) handleCreateStarGiftAuctionAPI(w http.ResponseWriter, r *http.Request) {
+	var body createStarGiftAuctionAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
+	}
+	req := admin.CreateStarGiftAuctionRequest{
+		ReleasedBy: body.ReleasedBy, UpgradeStars: body.UpgradeStars, PerUserTotal: body.PerUserTotal, RequirePremium: body.RequirePremium, Birthday: body.Birthday, SortOrder: body.SortOrder,
+		SourceSHA:    body.SourceSHA,
+		CommandMeta:  s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "create-gift-auction"),
+		SourceGiftID: body.SourceGiftID, SourceRevisionID: body.SourceRevisionID, Title: body.Title, Stars: body.Stars, ConvertStars: body.ConvertStars,
+		Enabled: body.Enabled, SupportOnly: body.SupportOnly, AuctionSlug: body.AuctionSlug, AvailabilityTotal: body.AvailabilityTotal,
+		GiftsPerRound: body.GiftsPerRound, AuctionStartDate: body.AuctionStartDate, AuctionRoundDuration: body.AuctionRoundDuration,
+	}
+	result, err := s.callAdminAPI(r.Context(), "/v1/gifts/create-auction", req)
+	writeCommandResultAPI(w, result, err)
 }

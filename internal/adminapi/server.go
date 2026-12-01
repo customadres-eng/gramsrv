@@ -37,13 +37,29 @@ type Config struct {
 	//		})
 	//	}
 	ScopedTokens []ScopedToken
+	// Payments is optional: when set, the payment-provider admin routes mount
+	// behind payments.manage and the panel can list providers/intents and run a
+	// reconciliation sweep.
+	Payments PaymentAdmin
+}
+
+// PaymentAdmin is the payment-provider surface exposed to the admin panel. It is
+// satisfied by app/paymentproviders.Service via structural typing, so the api
+// package does not depend on the concrete implementation.
+type PaymentAdmin interface {
+	Providers() []domain.PaymentProviderInfo
+	PaymentIntents(ctx context.Context, limit int) ([]domain.PaymentIntent, error)
+	ReconcileOnce(ctx context.Context) (int, error)
+	Retry(ctx context.Context, token string) (bool, error)
 }
 
 type Service interface {
 	SetAccountFrozen(ctx context.Context, req admin.SetAccountFrozenRequest) (admin.CommandResult, error)
+	DeleteAccount(ctx context.Context, req admin.DeleteAccountRequest) (admin.CommandResult, error)
 	GrantPremium(ctx context.Context, req admin.GrantPremiumRequest) (admin.CommandResult, error)
 	GrantStars(ctx context.Context, req admin.GrantStarsRequest) (admin.CommandResult, error)
 	GrantStarsAll(ctx context.Context, req admin.GrantStarsAllRequest) (admin.CommandResult, error)
+	UpdateDonationChain(ctx context.Context, req admin.UpdateDonationChainRequest) (admin.CommandResult, error)
 	SetVerified(ctx context.Context, req admin.SetVerifiedRequest) (admin.CommandResult, error)
 	SetUserFlags(ctx context.Context, req admin.SetUserFlagsRequest) (admin.CommandResult, error)
 	SetChannelVerified(ctx context.Context, req admin.SetChannelVerifiedRequest) (admin.CommandResult, error)
@@ -77,7 +93,9 @@ type Service interface {
 	AddStickerToSet(ctx context.Context, req admin.AddStickerToSetRequest) (admin.CommandResult, error)
 	RemoveStickerFromSet(ctx context.Context, req admin.RemoveStickerFromSetRequest) (admin.CommandResult, error)
 	StickerDocumentAnimation(ctx context.Context, documentID int64) ([]byte, string, bool, error)
+	LiveMedia(ctx context.Context, locationKey string) ([]byte, string, bool, error)
 	ImportStarGift(ctx context.Context, req admin.ImportStarGiftRequest) (admin.CommandResult, error)
+	CreateStarGiftAuction(ctx context.Context, req admin.CreateStarGiftAuctionRequest) (admin.CommandResult, error)
 	ImportGiftPack(ctx context.Context, req admin.ImportGiftPackRequest) (admin.CommandResult, error)
 	ImportOfficialStarGift(ctx context.Context, req admin.ImportOfficialStarGiftRequest) (admin.CommandResult, error)
 	OfficialStarGifts(ctx context.Context) ([]officialgifts.GiftSummary, error)
@@ -85,6 +103,7 @@ type Service interface {
 	PublishStarGiftCollectibles(ctx context.Context, req admin.PublishStarGiftCollectiblesRequest) (admin.CommandResult, error)
 	SetStarGiftEnabled(ctx context.Context, req admin.SetStarGiftEnabledRequest) (admin.CommandResult, error)
 	SetStarGiftSortOrder(ctx context.Context, req admin.SetStarGiftSortOrderRequest) (admin.CommandResult, error)
+	SetNftGiftWallet(ctx context.Context, req admin.SetNftGiftWalletRequest) (admin.CommandResult, error)
 	GiveGift(ctx context.Context, req admin.GiveGiftRequest) (admin.CommandResult, error)
 	StarGiftAnimation(ctx context.Context, giftID int64) ([]byte, bool, error)
 	EmojiAnimation(ctx context.Context, documentID int64) ([]byte, bool, error)
@@ -135,6 +154,7 @@ type Service interface {
 	UpsertVerificationIcon(ctx context.Context, req admin.UpsertVerificationIconRequest) (admin.CommandResult, error)
 	SetVerificationIconActive(ctx context.Context, req admin.SetVerificationIconActiveRequest) (admin.CommandResult, error)
 	RevokeCustomVerification(ctx context.Context, req admin.RevokeCustomVerificationRequest) (admin.CommandResult, error)
+	GrantBotVerification(ctx context.Context, req admin.GrantBotVerificationRequest) (admin.CommandResult, error)
 	ApproveBotVerification(ctx context.Context, req admin.ApproveBotVerificationRequest) (admin.CommandResult, error)
 	RejectBotVerification(ctx context.Context, req admin.RejectBotVerificationRequest) (admin.CommandResult, error)
 	RevokeBotVerification(ctx context.Context, req admin.RevokeBotVerificationRequest) (admin.CommandResult, error)
@@ -174,6 +194,23 @@ type userByPhoneResolver interface {
 	ResolveUserByPhone(context.Context, string) (domain.User, bool, error)
 }
 
+// itemPricesService is optional for the same reason: test doubles that predate
+// shop pricing keep working, and the routes answer 503 when it is absent.
+type itemPricesService interface {
+	ItemPrices(ctx context.Context, enabledOnly bool) ([]domain.ItemPrice, error)
+	StarsRate(ctx context.Context) (int64, error)
+	UpdateItemPrice(ctx context.Context, req admin.UpdateItemPriceRequest) (admin.CommandResult, error)
+	SetStarsRate(ctx context.Context, req admin.SetStarsRateRequest) (admin.CommandResult, error)
+}
+
+// storageService is the optional storage-maintenance capability. It is
+// type-asserted so the admin API's Service interface (and its test doubles)
+// stay unchanged when the feature is not wired.
+type storageService interface {
+	StorageOrphans(ctx context.Context) (domain.StorageOrphanReport, error)
+	PurgeStorageOrphans(ctx context.Context, req admin.PurgeStorageOrphansRequest) (admin.CommandResult, error)
+}
+
 func Start(ctx context.Context, cfg Config, svc Service, log *zap.Logger) (*http.Server, error) {
 	cfg.Addr = strings.TrimSpace(cfg.Addr)
 	if cfg.Addr == "" {
@@ -188,16 +225,16 @@ func Start(ctx context.Context, cfg Config, svc Service, log *zap.Logger) (*http
 	if log == nil {
 		log = zap.NewNop()
 	}
-	server := &Server{token: cfg.Token, scoped: cfg.ScopedTokens, svc: svc, log: log}
+	server := &Server{token: cfg.Token, scoped: cfg.ScopedTokens, svc: svc, payments: cfg.Payments, log: log}
 	httpServer := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           server.routes(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {
-		log.Info("Admin API 已启用", zap.String("addr", cfg.Addr))
+		log.Info("Admin API enabled", zap.String("addr", cfg.Addr))
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Warn("Admin API 退出", zap.Error(err))
+			log.Warn("Admin API exited", zap.Error(err))
 		}
 	}()
 	go func() {
@@ -210,10 +247,11 @@ func Start(ctx context.Context, cfg Config, svc Service, log *zap.Logger) (*http
 }
 
 type Server struct {
-	token  string
-	scoped []ScopedToken
-	svc    Service
-	log    *zap.Logger
+	token    string
+	scoped   []ScopedToken
+	svc      Service
+	payments PaymentAdmin
+	log      *zap.Logger
 }
 
 func (s *Server) routes() http.Handler {
@@ -222,6 +260,7 @@ func (s *Server) routes() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("POST /v1/accounts/set-frozen", s.authenticated(s.handleSetAccountFrozen))
+	mux.HandleFunc("POST /v1/accounts/delete", s.authenticated(s.handleDeleteAccount))
 	mux.HandleFunc("POST /v1/accounts/grant-premium", s.authorized(PermissionPremiumManage, s.handleGrantPremium))
 	mux.HandleFunc("POST /v1/accounts/refund-premium", s.authorized(PermissionPremiumManage, s.handleRefundPremium))
 	mux.HandleFunc("GET /v1/premium/plans", s.authorized(PermissionPremiumManage, s.handlePremiumPlans))
@@ -232,11 +271,24 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/accounts/grant-stars-all", s.authenticated(s.handleGrantStarsAll))
 	mux.HandleFunc("POST /v1/accounts/debit-stars", s.authenticated(s.handleDebitStars))
 	mux.HandleFunc("POST /v1/accounts/resolve-by-phone", s.authenticated(s.handleResolveUserByPhone))
+	mux.HandleFunc("POST /v1/donations/chains/update", s.authorized(PermissionDonationsManage, s.handleUpdateDonationChain))
+	if s.payments != nil {
+		mux.HandleFunc("GET /v1/payments/providers", s.authorized(PermissionPaymentsManage, s.handlePaymentProviders))
+		mux.HandleFunc("GET /v1/payments/intents", s.authorized(PermissionPaymentsManage, s.handlePaymentIntents))
+		mux.HandleFunc("POST /v1/payments/reconcile", s.authorized(PermissionPaymentsManage, s.handlePaymentReconcile))
+		mux.HandleFunc("POST /v1/payments/intents/{token}/retry", s.authorized(PermissionPaymentsManage, s.handlePaymentIntentRetry))
+	}
+	mux.HandleFunc("GET /v1/item-prices", s.authorized(PermissionPricesManage, s.handleItemPrices))
+	mux.HandleFunc("POST /v1/item-prices/update", s.authorized(PermissionPricesManage, s.handleUpdateItemPrice))
+	mux.HandleFunc("POST /v1/item-prices/set-rate", s.authorized(PermissionPricesManage, s.handleSetStarsRate))
 	mux.HandleFunc("POST /v1/accounts/set-verified", s.authenticated(s.handleSetVerified))
 	mux.HandleFunc("POST /v1/accounts/set-flags", s.authenticated(s.handleSetUserFlags))
 	mux.HandleFunc("POST /v1/accounts/set-support", s.authenticated(s.handleSetSupport))
 	mux.HandleFunc("POST /v1/accounts/set-username", s.authenticated(s.handleSetUsername))
 	mux.HandleFunc("GET /v1/accounts/{id}/avatar", s.authenticated(s.handleAccountAvatar))
+	mux.HandleFunc("GET /v1/media", s.authenticated(s.handleLiveMedia))
+	mux.HandleFunc("GET /v1/storage/orphans", s.authorized(PermissionStorageRead, s.handleStorageOrphans))
+	mux.HandleFunc("POST /v1/storage/purge", s.authorized(PermissionStorageManage, s.handlePurgeStorageOrphans))
 	mux.HandleFunc("POST /v1/accounts/set-profile", s.authenticated(s.handleSetProfile))
 	mux.HandleFunc("POST /v1/accounts/set-phone", s.authenticated(s.handleSetPhone))
 	mux.HandleFunc("POST /v1/accounts/set-login-email", s.authenticated(s.handleSetLoginEmail))
@@ -267,6 +319,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/stickers/remove", s.authenticated(s.handleRemoveStickerFromSet))
 	mux.HandleFunc("GET /v1/stickers/documents/{id}/animation", s.authenticated(s.handleStickerDocumentAnimation))
 	mux.HandleFunc("POST /v1/gifts/import", s.authenticated(s.handleImportStarGift))
+	mux.HandleFunc("POST /v1/gifts/create-auction", s.authenticated(s.handleCreateStarGiftAuction))
 	mux.HandleFunc("POST /v1/gifts/import-pack", s.authenticated(s.handleImportGiftPack))
 	mux.HandleFunc("GET /v1/official-gifts", s.authenticated(s.handleOfficialStarGifts))
 	mux.HandleFunc("GET /v1/official-gifts/{id}/animation", s.authenticated(s.handleOfficialStarGiftAnimation))
@@ -275,6 +328,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/gifts/set-enabled", s.authenticated(s.handleSetStarGiftEnabled))
 	mux.HandleFunc("POST /v1/gifts/set-sort-order", s.authenticated(s.handleSetStarGiftSortOrder))
 	mux.HandleFunc("POST /v1/gifts/give", s.authenticated(s.handleGiveGift))
+	mux.HandleFunc("POST /v1/gifts/set-nft-wallet", s.authenticated(s.handleSetNftGiftWallet))
 	mux.HandleFunc("GET /v1/gifts/{id}/animation", s.authenticated(s.handleStarGiftAnimation))
 	mux.HandleFunc("GET /v1/emoji/{id}/animation", s.authenticated(s.handleEmojiAnimation))
 	mux.HandleFunc("GET /v1/gif-catalog", s.authenticated(s.handleGifCatalog))
@@ -299,6 +353,12 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/collectible-usernames/delete", s.authenticated(s.handleDeleteCollectibleUsername))
 	mux.HandleFunc("GET /v1/collectible-usernames", s.authenticated(s.handleCollectibleUsernames))
 	mux.HandleFunc("GET /v1/collectible-usernames/{id}", s.authenticated(s.handleCollectibleUsername))
+	mux.HandleFunc("POST /v1/name-auctions/open", s.authenticated(s.handleOpenNameAuction))
+	mux.HandleFunc("POST /v1/name-auctions/bid", s.authenticated(s.handleBidNameAuction))
+	mux.HandleFunc("POST /v1/name-auctions/settle", s.authenticated(s.handleSettleNameAuction))
+	mux.HandleFunc("GET /v1/name-auctions", s.authenticated(s.handleNameAuctions))
+	mux.HandleFunc("GET /v1/name-auctions/{id}", s.authenticated(s.handleNameAuction))
+	mux.HandleFunc("GET /v1/name-auctions/{id}/bids", s.authenticated(s.handleNameAuctionBids))
 	mux.HandleFunc("POST /v1/collectible-phones/mint", s.authenticated(s.handleMintCollectiblePhone))
 	mux.HandleFunc("POST /v1/collectible-phones/update-price", s.authenticated(s.handleUpdateCollectiblePhonePrice))
 	mux.HandleFunc("POST /v1/collectible-phones/transfer", s.authenticated(s.handleTransferCollectiblePhone))
@@ -342,6 +402,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/botverification/icons/upsert", s.authorized(PermissionBotVerificationManage, s.handleUpsertVerificationIcon))
 	mux.HandleFunc("POST /v1/botverification/icons/set-active", s.authorized(PermissionBotVerificationManage, s.handleSetVerificationIconActive))
 	mux.HandleFunc("POST /v1/botverification/marks/revoke", s.authorized(PermissionBotVerificationManage, s.handleRevokeCustomVerification))
+	mux.HandleFunc("POST /v1/botverification/marks/grant", s.authorized(PermissionBotVerificationManage, s.handleGrantBotVerificationMark))
 	return mux
 }
 
@@ -351,6 +412,15 @@ func (s *Server) handleSetAccountFrozen(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	result, err := s.svc.SetAccountFrozen(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
+func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
+	var req admin.DeleteAccountRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.svc.DeleteAccount(r.Context(), req)
 	writeCommandResult(w, result, err)
 }
 
@@ -503,6 +573,15 @@ func (s *Server) handleDebitStars(w http.ResponseWriter, r *http.Request) {
 	writeCommandResult(w, result, err)
 }
 
+func (s *Server) handleUpdateDonationChain(w http.ResponseWriter, r *http.Request) {
+	var req admin.UpdateDonationChainRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.svc.UpdateDonationChain(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
 func (s *Server) handleSetVerified(w http.ResponseWriter, r *http.Request) {
 	var req admin.SetVerifiedRequest
 	if !decodeJSON(w, r, &req) {
@@ -575,6 +654,71 @@ func (s *Server) handleAccountAvatar(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", mimeType)
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.Header().Set("Cache-Control", "private, max-age=300")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleStorageOrphans(w http.ResponseWriter, r *http.Request) {
+	svc, ok := s.svc.(storageService)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "storage maintenance is not configured")
+		return
+	}
+	report, err := svc.StorageOrphans(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handlePurgeStorageOrphans(w http.ResponseWriter, r *http.Request) {
+	svc, ok := s.svc.(storageService)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "storage maintenance is not configured")
+		return
+	}
+	var req admin.PurgeStorageOrphansRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := svc.PurgeStorageOrphans(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
+func (s *Server) handleLiveMedia(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimSpace(r.URL.Query().Get("key"))
+	if key == "" {
+		writeError(w, http.StatusBadRequest, "missing key")
+		return
+	}
+	data, mimeType, found, err := s.svc.LiveMedia(r.Context(), key)
+	if errors.Is(err, admin.ErrLiveMediaTooLarge) {
+		writeError(w, http.StatusRequestEntityTooLarge, "media is larger than 16 MiB")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !found {
+		http.NotFound(w, r)
+		return
+	}
+	// The MIME type is sniffed from the bytes, never trusted from the uploader;
+	// nosniff + sandbox stop the browser turning a document into active content
+	// on the panel origin, and anything not an allowlisted media type downloads
+	// instead of rendering.
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("Content-Type", mimeType)
+	if mimeType == "application/octet-stream" {
+		w.Header().Set("Content-Disposition", "attachment")
+	}
+	// Private message media must not stay fresh in a browser cache after the
+	// session ends or loses messages.read.
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
 }
@@ -1107,7 +1251,12 @@ func (s *Server) handlePublishStarGiftCollectibles(w http.ResponseWriter, r *htt
 	}
 	req.GiftID = giftID
 	seen := make(map[string]struct{}, len(req.Models)+len(req.Patterns))
-	if len(req.Models)+len(req.Patterns) > 128 {
+	// Keep the wire guard aligned with the domain pool limit.  A collectible
+	// revision may contain up to MaxStarGiftCollectibleAttributesPerKind
+	// attributes in each kind; the endpoint receives models and patterns in one
+	// multipart request, so the combined guard must not reject a valid pool
+	// merely because it has more than the old 128-file operational cap.
+	if len(req.Models)+len(req.Patterns) > domain.MaxStarGiftCollectibleAttributesPerKind {
 		writeError(w, http.StatusBadRequest, "too many collectible animation files")
 		return
 	}
@@ -1173,6 +1322,15 @@ func (s *Server) handleGiveGift(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := s.svc.GiveGift(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
+func (s *Server) handleSetNftGiftWallet(w http.ResponseWriter, r *http.Request) {
+	var req admin.SetNftGiftWalletRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.svc.SetNftGiftWallet(r.Context(), req)
 	writeCommandResult(w, result, err)
 }
 
@@ -2288,4 +2446,13 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (s *Server) handleCreateStarGiftAuction(w http.ResponseWriter, r *http.Request) {
+	var req admin.CreateStarGiftAuctionRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.svc.CreateStarGiftAuction(r.Context(), req)
+	writeCommandResult(w, result, err)
 }

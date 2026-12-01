@@ -2,6 +2,8 @@ package rpc
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"sort"
 	"strings"
@@ -20,19 +22,23 @@ func (r *Router) onMessagesSendMessage(ctx context.Context, req *tg.MessagesSend
 	defer func() {
 		r.metrics().MessageSend(r.clock.Now().Sub(start), duplicate, sendErr)
 	}()
-	if utf8.RuneCountInString(req.Message) > maxSendMessageTextLength {
-		sendErr = messageTooLongErr()
-		return nil, sendErr
-	}
-	if len(req.Entities) > maxMessageEntityCount {
-		sendErr = entitiesTooLongErr()
-		return nil, sendErr
-	}
 	if req.RandomID == 0 {
 		sendErr = randomIDEmptyErr()
 		return nil, sendErr
 	}
+	if req.ScheduleRepeatPeriod != 0 {
+		sendErr = scheduleDateInvalidErr()
+		return nil, sendErr
+	}
 	if req.QuickReplyShortcut != nil {
+		if utf8.RuneCountInString(req.Message) > maxSendMessageTextLength {
+			sendErr = messageTooLongErr()
+			return nil, sendErr
+		}
+		if len(req.Entities) > maxMessageEntityCount {
+			sendErr = entitiesTooLongErr()
+			return nil, sendErr
+		}
 		updates, err := r.onMessagesSaveQuickReplyText(ctx, req)
 		if err != nil {
 			sendErr = err
@@ -40,42 +46,330 @@ func (r *Router) onMessagesSendMessage(ctx context.Context, req *tg.MessagesSend
 		}
 		return updates, nil
 	}
-	if req.ScheduleRepeatPeriod != 0 {
-		sendErr = scheduleDateInvalidErr()
-		return nil, sendErr
-	}
+
 	if err := sendMessageUnsupportedOptionErr(req); err != nil {
 		sendErr = err
 		return nil, sendErr
 	}
+
+	if utf8.RuneCountInString(req.Message) > maxSendMessageTextLength {
+		var updates tg.UpdatesClass
+		updates, duplicate, sendErr = r.sendSplitMessage(ctx, req)
+		return updates, sendErr
+	}
+
+	var updates tg.UpdatesClass
+	updates, duplicate, sendErr = r.sendSingleSendMessage(ctx, req)
+	return updates, sendErr
+}
+
+// Bound the number of independent writes one RPC may admit. A failed suffix is
+// resumed with stable ids; already committed chunks retain their original PTS.
+const maxSendMessageChunks = 16
+
+func splitMessageRandomID(parent int64, index int) int64 {
+	if index == 0 {
+		return parent
+	}
+	var key [16]byte
+	binary.LittleEndian.PutUint64(key[:8], uint64(parent))
+	binary.LittleEndian.PutUint64(key[8:], uint64(index))
+	sum := sha256.Sum256(append([]byte("telesrv:split-message:v1:"), key[:]...))
+	id := int64(binary.LittleEndian.Uint64(sum[:8]))
+	if id == 0 || id == parent {
+		id = parent ^ int64(index) ^ (1 << 62)
+	}
+	if id == 0 {
+		id = -1
+	}
+	return id
+}
+
+func (r *Router) sendSplitMessage(ctx context.Context, req *tg.MessagesSendMessageRequest) (tg.UpdatesClass, bool, error) {
+	if !utf8.ValidString(req.Message) || utf8.RuneCountInString(req.Message) > maxSendMessageTextLength*maxSendMessageChunks {
+		return nil, false, messageTooLongErr()
+	}
+	// Rich messages and paid/suggested posts have one aggregate, price or approval
+	// boundary. Splitting those would change the request's economic semantics.
+	_, hasSuggestedPost := req.GetSuggestedPost()
+	if req.RichMessage != nil || req.AllowPaidStars != 0 || hasSuggestedPost {
+		return nil, false, messageTooLongErr()
+	}
+	if len(req.Entities) > maxMessageEntityCount {
+		return nil, false, entitiesTooLongErr()
+	}
+	converted := domainMessageEntities(req.Entities)
+	if len(converted) != len(req.Entities) || !validEphemeralEntityBounds(req.Message, converted) {
+		return nil, false, entityBoundsInvalidErr()
+	}
+	fingerprint, err := sendMessageIdempotencyFingerprint(req)
+	if err != nil {
+		return nil, false, entityBoundsInvalidErr()
+	}
+	chunks := splitMessageRunes(req.Message, maxSendMessageTextLength)
+	results := make([]tg.UpdatesClass, 0, len(chunks))
+	allDuplicate := true
+	offset := 0
+	for i, chunk := range chunks {
+		end := offset + utf16CodeUnitLen(chunk)
+		part := *req
+		part.Flags = 0
+		part.Message = chunk
+		part.Entities = sliceTGEntitiesForChunk(req.Entities, offset, end)
+		part.RandomID = splitMessageRandomID(req.RandomID, i)
+		if i != len(chunks)-1 {
+			part.ClearDraft = false
+			part.ReplyMarkup = nil
+			part.Effect = 0
+		}
+		// Every fragment is bound to the entire original intent. Reusing the parent
+		// random_id with a different suffix must fail even when its first chunk matches.
+		result, duplicate, err := r.sendSingleSendMessage(ctx, &part, fingerprint)
+		if err != nil {
+			return nil, false, err
+		}
+		allDuplicate = allDuplicate && duplicate
+		results = append(results, result)
+		offset = end
+	}
+	return combineSendUpdates(results), allDuplicate, nil
+}
+
+func splitMessageRunes(text string, limit int) []string {
+	if limit <= 0 {
+		return []string{text}
+	}
+	runes := []rune(text)
+	if len(runes) <= limit {
+		return []string{text}
+	}
+	var chunks []string
+	for len(runes) > 0 {
+		if len(runes) <= limit {
+			chunks = append(chunks, string(runes))
+			break
+		}
+		chunks = append(chunks, string(runes[:limit]))
+		runes = runes[limit:]
+	}
+	return chunks
+}
+
+func sliceTGEntitiesForChunk(entities []tg.MessageEntityClass, chunkStartUtf16, chunkEndUtf16 int) []tg.MessageEntityClass {
+	if len(entities) == 0 {
+		return nil
+	}
+	var out []tg.MessageEntityClass
+	for _, entity := range entities {
+		if entity == nil {
+			continue
+		}
+		entStart := entity.GetOffset()
+		entLength := entity.GetLength()
+		if entStart < 0 || entLength <= 0 {
+			continue
+		}
+		entEnd := entStart + entLength
+		overlapStart := entStart
+		if chunkStartUtf16 > overlapStart {
+			overlapStart = chunkStartUtf16
+		}
+		overlapEnd := entEnd
+		if chunkEndUtf16 < overlapEnd {
+			overlapEnd = chunkEndUtf16
+		}
+		if overlapEnd > overlapStart {
+			newOffset := overlapStart - chunkStartUtf16
+			newLength := overlapEnd - overlapStart
+			cloned := cloneEntityWithBounds(entity, newOffset, newLength)
+			if cloned != nil {
+				out = append(out, cloned)
+			}
+		}
+	}
+	return out
+}
+
+func cloneEntityWithBounds(entity tg.MessageEntityClass, offset, length int) tg.MessageEntityClass {
+	switch e := entity.(type) {
+	case *tg.MessageEntityUnknown:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityMention:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityHashtag:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityBotCommand:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityURL:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityEmail:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityBold:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityItalic:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityCode:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityPre:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityTextURL:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityMentionName:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.InputMessageEntityMentionName:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityPhone:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityCashtag:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityUnderline:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityStrike:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityBankCard:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntitySpoiler:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityCustomEmoji:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityBlockquote:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityFormattedDate:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityDiffInsert:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityDiffReplace:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	case *tg.MessageEntityDiffDelete:
+		c := *e
+		c.Offset = offset
+		c.Length = length
+		return &c
+	default:
+		return nil
+	}
+}
+
+func (r *Router) sendSingleSendMessage(ctx context.Context, req *tg.MessagesSendMessageRequest, splitFingerprint ...[]byte) (tg.UpdatesClass, bool, error) {
+	if utf8.RuneCountInString(req.Message) > maxSendMessageTextLength {
+		return nil, false, messageTooLongErr()
+	}
+	if len(req.Entities) > maxMessageEntityCount {
+		return nil, false, entitiesTooLongErr()
+	}
+	if req.RandomID == 0 {
+		return nil, false, randomIDEmptyErr()
+	}
+	if req.ScheduleRepeatPeriod != 0 {
+		return nil, false, scheduleDateInvalidErr()
+	}
+	if err := sendMessageUnsupportedOptionErr(req); err != nil {
+		return nil, false, err
+	}
 	userID, _, err := r.currentUserID(ctx)
 	if err != nil {
-		sendErr = internalErr()
-		return nil, sendErr
+		return nil, false, internalErr()
 	}
 	if userID == 0 {
-		sendErr = peerIDInvalidErr()
-		return nil, sendErr
+		return nil, false, peerIDInvalidErr()
 	}
 	peer, ok := r.domainPeerFromInputPeer(userID, req.Peer)
 	if !ok || peer.ID == 0 {
-		sendErr = peerIDInvalidErr()
-		return nil, sendErr
+		return nil, false, peerIDInvalidErr()
 	}
 	idempotencyFingerprint, err := sendMessageIdempotencyFingerprint(req)
-	if err != nil {
-		sendErr = internalErr()
-		return nil, sendErr
+	if len(splitFingerprint) != 0 {
+		idempotencyFingerprint = splitFingerprint[0]
 	}
-	// 自动实体必须在普通/频道/monoforum 分流前完成，保证所有文本写路径持久化同一份
-	// 服务端补全结果。指纹仍基于原始请求，派生实体不改变 random_id 幂等语义。
+	if err != nil {
+		return nil, false, internalErr()
+	}
+	// Auto entities must be resolved before the plain/channel/monoforum split so that every text
+	// write path persists the same server-augmented result. The fingerprint is still based on the
+	// original request; derived entities do not change random_id idempotency semantics.
 	entities := req.Entities
 	if req.RichMessage == nil {
 		entities = r.augmentAutoEntities(req.Message, entities)
 	}
+	if err := r.checkChatTextPolicy(ctx, req.Message); err != nil {
+		return nil, false, err
+	}
 	suggestedInput, hasSuggestedPost := req.GetSuggestedPost()
-	// monoforum 普通用户发送不带 reply_to，saved_peer 必须由服务端推导为自己；管理员回复才必须
-	// 显式携带 monoforum_peer_id。仅凭 reply_to 判路由会把用户请求误送进普通 megagroup 路径。
+	// A normal user sending in a monoforum carries no reply_to, so saved_peer must be derived by
+	// the server as themselves; only admin replies must carry monoforum_peer_id explicitly.
+	// Routing solely by reply_to would misroute user requests into the plain megagroup path.
 	var mono domain.Channel
 	var monoforum, monoforumAdmin bool
 	if peer.Type == domain.PeerTypeChannel && r.deps.Channels != nil {
@@ -84,55 +378,45 @@ func (r *Router) onMessagesSendMessage(ctx context.Context, req *tg.MessagesSend
 		case err == nil:
 			monoforum = true
 		case !errors.Is(err, domain.ErrChannelInvalid):
-			sendErr = internalErr()
-			return nil, sendErr
+			return nil, false, internalErr()
 		}
 	}
 	if hasSuggestedPost && !monoforum {
-		sendErr = suggestedPostPeerInvalidErr()
-		return nil, sendErr
+		return nil, false, suggestedPostPeerInvalidErr()
 	}
 	if monoforum {
 		suggestedPost, suggestedErr := domainSuggestedPost(suggestedInput, hasSuggestedPost)
 		if suggestedErr != nil {
-			sendErr = suggestedErr
-			return nil, sendErr
+			return nil, false, suggestedErr
 		}
 		savedPeer, err := r.monoforumSavedPeerForSender(userID, monoforumAdmin, req.ReplyTo)
 		if err != nil {
-			sendErr = err
-			return nil, sendErr
+			return nil, false, err
 		}
 		replyTo, err := r.monoforumMessageReplyFromInput(ctx, userID, peer, req.ReplyTo)
 		if err != nil {
-			sendErr = err
-			return nil, sendErr
+			return nil, false, err
 		}
 		replay, err := r.lookupChannelSendReplay(ctx, userID, peer.ID, savedPeer, req.RandomID, idempotencyFingerprint)
 		if err != nil {
-			sendErr = err
-			return nil, err
+			return nil, false, err
 		}
 		if replay.found {
-			duplicate = true
 			if req.ClearDraft {
 				r.clearDraftAfterSend(ctx, userID, peer, replyTo)
 			}
 			updates, projectionErr := r.monoforumSendUpdatesStrict(ctx, userID, replay.channel.Channel, savedPeer, replay.channel)
 			if projectionErr != nil {
-				sendErr = projectionErr
-				return nil, projectionErr
+				return nil, false, projectionErr
 			}
-			return updates, nil
+			return updates, true, nil
 		}
 		if err := r.checkSendRateLimit(ctx, userID, 1); err != nil {
-			sendErr = err
-			return nil, sendErr
+			return nil, false, err
 		}
 		checkedPeer, err := r.checkedDomainPeerFromInputPeer(ctx, userID, req.Peer)
 		if err != nil {
-			sendErr = err
-			return nil, sendErr
+			return nil, false, err
 		}
 		updates, err := r.sendMonoforumMessage(ctx, userID, checkedPeer, mono, monoforumAdmin, domain.SendMonoforumMessageRequest{
 			SavedPeer:              savedPeer,
@@ -149,70 +433,60 @@ func (r *Router) onMessagesSendMessage(ctx context.Context, req *tg.MessagesSend
 			ClearDraft:             req.ClearDraft,
 		})
 		if err != nil {
-			sendErr = err
-			return nil, sendErr
+			return nil, false, err
 		}
-		return updates, nil
+		return updates, false, nil
 	}
 	replay, err := r.lookupOutgoingReplay(ctx, userID, peer, req.RandomID, idempotencyFingerprint)
 	if err != nil {
-		sendErr = err
-		return nil, err
+		return nil, false, err
 	}
 	if replay.found {
-		duplicate = true
-		return r.outgoingReplayUpdates(ctx, userID, peer, req.RandomID, replay), nil
+		return r.outgoingReplayUpdates(ctx, userID, peer, req.RandomID, replay), true, nil
 	}
 	// Mutable catalog state, rate accounting and access checks are intentionally after exact
 	// replay lookup: a committed send remains acknowledgeable after those states change.
 	if r.messageEffectInvalid(ctx, req.Effect) {
-		sendErr = effectIDInvalidErr()
-		return nil, sendErr
+		return nil, false, effectIDInvalidErr()
 	}
 	if err := r.checkSendRateLimit(ctx, userID, 1); err != nil {
-		sendErr = err
-		return nil, sendErr
+		return nil, false, err
 	}
 	peer, err = r.checkedDomainPeerFromInputPeer(ctx, userID, req.Peer)
 	if err != nil {
-		sendErr = err
-		return nil, sendErr
+		return nil, false, err
 	}
-	// reply_markup：bot 可发送 inline keyboard 与普通 reply keyboard/hide/force；
-	// 非 bot 静默丢弃。仅请求携带 markup 时查询 is_bot。
-	// 仅在请求携带 markup 时才查 is_bot，避免普通发送多打一次查询。
+	// reply_markup: a bot may send an inline keyboard or a plain reply keyboard/hide/force;
+	// for non-bots it is silently dropped. is_bot is only queried when the request carries a markup,
+	// to avoid an extra lookup on ordinary sends.
 	var replyMarkup *domain.MessageReplyMarkup
 	if req.ReplyMarkup != nil {
 		replyMarkup, err = domainOutgoingReplyMarkupForSender(req.ReplyMarkup, r.userIsBot(ctx, userID))
 		if err != nil {
-			sendErr = replyMarkupErr(err)
-			return nil, sendErr
+			return nil, false, replyMarkupErr(err)
 		}
 		if err := r.validateReplyMarkupForPeer(ctx, userID, peer, replyMarkup); err != nil {
-			sendErr = err
-			return nil, sendErr
+			return nil, false, err
 		}
 	}
-	// rich_message（Layer 228 富文本）：blocks、HTML、Markdown 均在边界归一为
-	// PageBlock + 内嵌媒体快照；普通消息恒 nil。
+	// rich_message (Layer 228 rich text): blocks, HTML and Markdown are all normalized at the
+	// boundary into PageBlock + embedded media snapshot; always nil for ordinary messages.
 	var richMessage *domain.MessageRichMessage
 	if req.RichMessage != nil {
 		richMessage, err = r.domainRichMessageFromInput(ctx, req.RichMessage)
 		if err != nil {
-			sendErr = err
-			return nil, sendErr
+			return nil, false, err
 		}
 	}
 	if req.Message != "" && richMessage != nil {
-		sendErr = mediaInvalidErr()
-		return nil, sendErr
+		return nil, false, mediaInvalidErr()
 	}
 	if req.Message == "" && richMessage == nil {
-		sendErr = messageEmptyErr()
-		return nil, sendErr
+		return nil, false, messageEmptyErr()
 	}
-	// 链接预览：纯文本消息（私聊或频道）含可预览 URL 且未抑制时，挂 pending 占位，异步解析回填。
-	// 富文本消息有独立媒体语义，不叠加。
+	// Link preview: when a plain-text message (private chat or channel) contains a previewable URL
+	// and previews are not suppressed, attach a pending placeholder and fill it in asynchronously.
+	// Rich-text messages have their own media semantics and do not stack a preview.
 	var previewMedia *domain.MessageMedia
 	if richMessage == nil {
 		previewMedia = r.webPageMediaFromText(ctx, req.Message, entities, req.NoWebpage, req.InvertMedia)
@@ -234,10 +508,9 @@ func (r *Router) onMessagesSendMessage(ctx context.Context, req *tg.MessagesSend
 			allowPaidStars:         req.AllowPaidStars,
 		}, req.ScheduleDate, req.ScheduleRepeatPeriod)
 		if err != nil {
-			sendErr = err
-			return nil, err
+			return nil, false, err
 		}
-		return updates, nil
+		return updates, false, nil
 	}
 	updates, dup, err := r.sendOutgoing(ctx, userID, peer, outgoingSend{
 		randomID:               req.RandomID,
@@ -256,12 +529,10 @@ func (r *Router) onMessagesSendMessage(ctx context.Context, req *tg.MessagesSend
 		effect:                 req.Effect,
 		allowPaidStars:         req.AllowPaidStars,
 	})
-	duplicate = dup
 	if err != nil {
-		sendErr = err
-		return nil, sendErr
+		return nil, false, err
 	}
-	return updates, nil
+	return updates, dup, nil
 }
 
 func messageSendErr(err error) error {
@@ -283,6 +554,10 @@ func messageSendErr(err error) error {
 		return randomIDDuplicateErr()
 	case errors.Is(err, domain.ErrMessageEmpty):
 		return messageEmptyErr()
+	case errors.Is(err, domain.ErrPeerDeleted):
+		// The official shape for writing to an account that no longer exists:
+		// the peer is not a valid target, not a permission problem.
+		return peerIDInvalidErr()
 	default:
 		return internalErr()
 	}
@@ -307,8 +582,9 @@ func (r *Router) messageReplyFromInput(ctx context.Context, userID int64, peer d
 	if !ok {
 		switch st := input.(type) {
 		case *tg.InputReplyToStory:
-			// story 回复（评论）：客户端发一条带 reply_to=inputReplyToStory 的私聊消息。
-			// 只支持回复会话对端（story 作者）的 story，投影为 messageReplyStoryHeader。
+			// story reply (comment): the client sends a private-chat message with
+			// reply_to=inputReplyToStory. Only replying to a story of the dialog peer (the story
+			// author) is supported, projected as messageReplyStoryHeader.
 			if st.StoryID <= 0 || st.StoryID > domain.MaxStoryID {
 				return nil, storyIDInvalidErr()
 			}
@@ -337,6 +613,11 @@ func (r *Router) messageReplyFromInput(ctx context.Context, userID int64, peer d
 	}
 	if _, ok := reply.GetPollOption(); ok {
 		return nil, pollOptionInvalidErr()
+	}
+	// Layer 232 rich quote is not modeled yet: storing only quote_text would silently drop the
+	// rich text, and with only quote_rich the entire quote would be lost, so reject before writing.
+	if _, ok := reply.GetQuoteRich(); ok {
+		return nil, quoteTextInvalidErr()
 	}
 	replyPeer := peer
 	if inputPeer, ok := reply.GetReplyToPeerID(); ok {
@@ -396,11 +677,12 @@ func (r *Router) messageReplyFromInput(ctx context.Context, userID int64, peer d
 
 func sendMessageUnsupportedOptionErr(req *tg.MessagesSendMessageRequest) error {
 	switch {
-	// reply_markup 不再一律拒绝：bot inline keyboard 在 sendOutgoing 前单独解析+校验
-	// （非 bot 静默丢弃，I1）。
+	// reply_markup is no longer rejected outright: a bot inline keyboard is parsed and validated
+	// separately before sendOutgoing (silently dropped for non-bots, I1).
 	case req.QuickReplyShortcut != nil:
 		return shortcutInvalidErr()
-	// req.Effect 不再一律拒绝：消息特效已实现，合法性在 messageEffectInvalid 单独校验。
+	// req.Effect is no longer rejected outright: message effects are implemented; validity is
+	// checked separately in messageEffectInvalid.
 	case req.AllowPaidStars < 0:
 		return starsAmountInvalidErr()
 	case req.AllowPaidFloodskip:
@@ -410,9 +692,11 @@ func sendMessageUnsupportedOptionErr(req *tg.MessagesSendMessageRequest) error {
 	}
 }
 
-// messageEffectInvalid 校验消息特效 id：0（无特效）恒合法；非零必须命中 getAvailableEffects
-// 目录（客户端只会从该目录选取 id），否则视为非法 → EFFECT_ID_INVALID。effects 目录常驻
-// 内存（seed 时构建），校验为内存线性扫描，不查库；effect==0 的常规发送零额外成本。
+// messageEffectInvalid validates a message effect id: 0 (no effect) is always valid; a non-zero
+// value must hit the getAvailableEffects catalog (clients only pick ids from that catalog),
+// otherwise it is invalid -> EFFECT_ID_INVALID. The effects catalog is resident in memory (built at
+// seed time) and validation is an in-memory linear scan, no DB lookup; an effect==0 ordinary send
+// costs nothing extra.
 func (r *Router) messageEffectInvalid(ctx context.Context, effect int64) bool {
 	if effect == 0 {
 		return false
@@ -667,7 +951,7 @@ func tgPrivateMessageUpdates(event domain.UpdateEvent, msg domain.Message, rando
 		Users:   users,
 		Chats:   chats,
 		Date:    date,
-		Seq:     0, // 私聊不维护账号级 seq，恒 0（客户端仅靠 pts 同步）
+		Seq:     0, // private chats keep no account-level seq, always 0 (clients sync by pts only)
 	}
 }
 
@@ -897,8 +1181,8 @@ func (r *Router) chatsForMessageUpdates(ctx context.Context, ownerUserID int64, 
 	return chats
 }
 
-// mentionUserIDsFromDomain 从 domain 实体与文本解析 @ 目标（转发/重放路径，
-// mentionName 实体已携带解析好的 user_id）。
+// mentionUserIDsFromDomain resolves @ targets from domain entities and text (forward/replay path;
+// mentionName entities already carry the resolved user_id).
 func (r *Router) mentionUserIDsFromDomain(ctx context.Context, currentUserID int64, message string, entities []domain.MessageEntity) []int64 {
 	seen := make(map[int64]struct{})
 	out := make([]int64, 0)

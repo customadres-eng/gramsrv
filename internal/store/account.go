@@ -2,15 +2,29 @@ package store
 
 import (
 	"context"
+	"time"
 
 	"telesrv/internal/domain"
 )
 
-// PasswordStore 持久化账号 2FA/SRP 配置。
+// PasswordStore persists account 2FA/SRP settings.
 type PasswordStore interface {
 	GetByUser(ctx context.Context, userID int64) (domain.PasswordSettings, bool, error)
 	LoginEmailOwner(ctx context.Context, email string) (int64, bool, error)
 	Save(ctx context.Context, userID int64, settings domain.PasswordSettings) error
+}
+
+// TmpPasswordStore persists account.getTmpPassword grants, at most one per
+// permanent auth key: PutTmpPassword replaces that authorization's previous
+// grant. Durable implementations delete the grant with its authorization and
+// return ErrAuthorizationStateChanged when the authorization no longer exists.
+type TmpPasswordStore interface {
+	PutTmpPassword(ctx context.Context, grant domain.TmpPasswordGrant) error
+	TmpPasswordByAuthKey(ctx context.Context, authKeyID [8]byte) (domain.TmpPasswordGrant, bool, error)
+	// DeleteTmpPassword removes the grant only if it still matches the proof and
+	// has not expired, returning whether a row was deleted. It is the single-use
+	// guard for callers outside the ledger transaction (the on-chain wallet path).
+	DeleteTmpPassword(ctx context.Context, authKeyID [8]byte, userID int64, secretHash [32]byte, now time.Time) (bool, error)
 }
 
 // AccountReactionSettingsStore persists account-level reaction preferences.
@@ -36,6 +50,8 @@ type AccountSettingsBatchStore interface {
 // NotifySettingsStore persists per-scope notification settings (specific peer /
 // forum topic / the three category defaults: users, chats, broadcasts).
 type NotifySettingsStore interface {
+	// GetForumTopicNotifySettings loads one bounded topic page for one owner and peer.
+	GetForumTopicNotifySettings(ctx context.Context, ownerUserID int64, peer domain.Peer, topicIDs []int) (map[int]domain.PeerNotifySettings, error)
 	GetNotifySettings(ctx context.Context, ownerUserID int64, scope domain.NotifyScope) (domain.PeerNotifySettings, bool, error)
 	SaveNotifySettings(ctx context.Context, ownerUserID int64, scope domain.NotifyScope, settings domain.PeerNotifySettings) error
 	ResetNotifySettings(ctx context.Context, ownerUserID int64) error

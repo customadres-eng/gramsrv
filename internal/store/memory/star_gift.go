@@ -10,13 +10,13 @@ import (
 	"telesrv/internal/domain"
 )
 
-// StarGiftStore 是 store.StarGiftStore 的内存实现。
+// StarGiftStore is the in-memory implementation of store.StarGiftStore.
 type StarGiftStore struct {
 	mu               sync.Mutex
 	nextID           int64
 	nextGiftID       int64
 	nextRevID        int64
-	gifts            []domain.SavedStarGift // 追加序
+	gifts            []domain.SavedStarGift // append order
 	catalog          map[int64]domain.StarGift
 	revisions        map[int64]domain.StarGift
 	enabled          map[int64]bool
@@ -26,19 +26,37 @@ type StarGiftStore struct {
 	uniqueByID       map[int64]domain.UniqueStarGift
 	uniqueBySlug     map[string]int64
 	collections      map[domain.Peer][]domain.StarGiftCollection
+	listings         map[int64][]domain.StarGiftAmount
+	displaySettings  map[int]domain.StarGiftCollectionDisplaySettings
 	nextAttributeID  int64
 	nextCollectionID int
 }
 
-// NewStarGiftStore 创建内存 StarGiftStore。
+// NewStarGiftStore creates an in-memory StarGiftStore.
 func NewStarGiftStore() *StarGiftStore {
 	return &StarGiftStore{
 		catalog: make(map[int64]domain.StarGift), revisions: make(map[int64]domain.StarGift),
 		enabled: make(map[int64]bool), sortOrder: make(map[int64]int), animations: make(map[int64][]byte),
 		collectibles: make(map[int64]domain.StarGiftCollectibleRevision),
 		uniqueByID:   make(map[int64]domain.UniqueStarGift), uniqueBySlug: make(map[string]int64),
-		collections: make(map[domain.Peer][]domain.StarGiftCollection),
+		collections:     make(map[domain.Peer][]domain.StarGiftCollection),
+		listings:        make(map[int64][]domain.StarGiftAmount),
+		displaySettings: make(map[int]domain.StarGiftCollectionDisplaySettings),
 	}
+}
+
+// SeedListings installs resale listing prices for tests, keyed by unique gift id.
+func (s *StarGiftStore) SeedListings(uniqueGiftID int64, amounts []domain.StarGiftAmount) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.listings[uniqueGiftID] = amounts
+}
+
+// SeedUnique installs a unique gift projection for tests.
+func (s *StarGiftStore) SeedUnique(unique domain.UniqueStarGift) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.uniqueByID[unique.ID] = unique
 }
 
 // SeedCatalog installs valid immutable catalog snapshots for tests.
@@ -111,6 +129,18 @@ func (s *StarGiftStore) CreateCatalogRevision(_ context.Context, write domain.St
 func (s *StarGiftStore) createCatalogRevisionLocked(write domain.StarGiftCatalogWrite) (domain.StarGiftCatalogEntry, error) {
 	giftID := write.GiftID
 	if giftID == 0 {
+		if write.ReserveAuctionSlug {
+			for _, gift := range s.catalog {
+				if gift.Auction && strings.EqualFold(gift.AuctionSlug, write.AuctionSlug) {
+					return domain.StarGiftCatalogEntry{}, domain.ErrStarGiftLifecycleInvalid
+				}
+			}
+			for _, pool := range s.collectibles {
+				if strings.EqualFold(pool.SlugPrefix, write.AuctionSlug) {
+					return domain.StarGiftCatalogEntry{}, domain.ErrStarGiftLifecycleInvalid
+				}
+			}
+		}
 		s.nextGiftID++
 		giftID = s.nextGiftID
 	} else {
@@ -136,7 +166,7 @@ func (s *StarGiftStore) createCatalogRevisionLocked(write domain.StarGiftCatalog
 		ReleasedBy: write.ReleasedBy, PerUserTotal: write.PerUserTotal,
 		PerUserRemains: write.PerUserTotal, LockedUntilDate: write.LockedUntilDate,
 		AuctionSlug: write.AuctionSlug, GiftsPerRound: write.GiftsPerRound,
-		AuctionStartDate: write.AuctionStartDate, UpgradeVariants: write.UpgradeVariants,
+		AuctionStartDate: write.AuctionStartDate, AuctionRoundDuration: write.AuctionRoundDuration, UpgradeVariants: write.UpgradeVariants,
 		Background: cloneStarGiftBackground(write.Background),
 	}
 	s.catalog[giftID] = gift
@@ -427,22 +457,61 @@ func (s *StarGiftStore) ListByOwnerFiltered(_ context.Context, filter domain.Sav
 		upgradable := false
 		if g.UniqueGiftID == 0 {
 			if gift, ok := s.catalog[g.GiftID]; ok {
-				upgradable = gift.UpgradeStars > 0 && gift.UpgradeIssued < gift.UpgradeTotal
+				upgradable = gift.UpgradeStars >= 0 && gift.UpgradeIssued < gift.UpgradeTotal
 			}
 		}
-		if filter.ExcludeUpgradable && upgradable {
+		if filter.ExcludeUpgradable && !filter.ExcludeUnupgradable && upgradable {
 			continue
 		}
-		if filter.ExcludeUnupgradable && !upgradable {
+		if filter.ExcludeUnupgradable && !filter.ExcludeUpgradable && !upgradable {
 			continue
+		}
+		// The in-memory store only produces lifecycle_status=active rows, while hosted rows are
+		// provided separately by the SQL-side host view, so exclude_hosted is a no-op here rather
+		// than filtering "uniquified gifts".
+		if filter.PeerColorAvailable {
+			gift, ok := s.catalog[g.GiftID]
+			if !ok || g.UniqueGiftID == 0 || !gift.PeerColorAvailable {
+				continue
+			}
 		}
 		if filter.CollectionID > 0 && !containsInt(g.CollectionIDs, filter.CollectionID) {
 			continue
 		}
 		matched = append(matched, g)
 	}
-	profileOrder := filter.CollectionID == 0
+	priceOf := func(g domain.SavedStarGift) int64 {
+		if g.UniqueGiftID != 0 {
+			if amounts, ok := s.listings[g.UniqueGiftID]; ok {
+				var maxXTR int64
+				for _, a := range amounts {
+					if a.Currency == domain.StarGiftCurrencyStars && a.Amount > maxXTR {
+						maxXTR = a.Amount
+					}
+				}
+				if maxXTR > 0 {
+					return maxXTR
+				}
+			}
+			if unique, ok := s.uniqueByID[g.UniqueGiftID]; ok &&
+				unique.ValueCurrency == "XTR" && unique.ValueAmount > 0 {
+				return unique.ValueAmount
+			}
+		}
+		if gift, ok := s.catalog[g.GiftID]; ok {
+			return gift.Stars
+		}
+		return 0
+	}
+	profileOrder := filter.CollectionID == 0 && !filter.SortByValue
 	sort.Slice(matched, func(i, j int) bool {
+		if filter.SortByValue {
+			pi, pj := priceOf(matched[i]), priceOf(matched[j])
+			if pi != pj {
+				return pi > pj
+			}
+			return matched[i].ID > matched[j].ID
+		}
 		if profileOrder {
 			iPinned := matched[i].PinnedOrder > 0
 			jPinned := matched[j].PinnedOrder > 0
@@ -453,20 +522,29 @@ func (s *StarGiftStore) ListByOwnerFiltered(_ context.Context, filter domain.Sav
 				return matched[i].PinnedOrder < matched[j].PinnedOrder
 			}
 		}
+		if profileOrder && matched[i].Date != matched[j].Date {
+			return matched[i].Date > matched[j].Date
+		}
 		return matched[i].ID > matched[j].ID
 	})
 	page := domain.SavedStarGiftPage{Count: len(matched)}
 	cursor, hasCursor := domain.DecodeSavedStarGiftListCursor(offset)
+	priceCursor, priceCursorID, hasPriceCursor := domain.DecodeSavedStarGiftPriceCursor(offset)
 	out := make([]domain.SavedStarGift, 0, limit+1)
 	for _, g := range matched {
-		if hasCursor {
+		if filter.SortByValue && hasPriceCursor {
+			price := priceOf(g)
+			if price > priceCursor || price == priceCursor && g.ID >= priceCursorID {
+				continue
+			}
+		} else if hasCursor {
 			if profileOrder {
 				if cursor.PinnedOrder > 0 {
 					if g.PinnedOrder > 0 && (g.PinnedOrder < cursor.PinnedOrder ||
-						g.PinnedOrder == cursor.PinnedOrder && g.ID >= cursor.ID) {
+						g.PinnedOrder == cursor.PinnedOrder && atOrBeforeProfileCursor(cursor, g)) {
 						continue
 					}
-				} else if g.PinnedOrder > 0 || g.ID >= cursor.ID {
+				} else if g.PinnedOrder > 0 || atOrBeforeProfileCursor(cursor, g) {
 					continue
 				}
 			} else if g.ID >= cursor.ID {
@@ -481,11 +559,15 @@ func (s *StarGiftStore) ListByOwnerFiltered(_ context.Context, filter domain.Sav
 	if len(out) > limit {
 		out = out[:limit]
 		last := out[len(out)-1]
-		pinnedOrder := 0
-		if profileOrder {
-			pinnedOrder = last.PinnedOrder
+		if filter.SortByValue {
+			page.NextOffset = domain.EncodeSavedStarGiftPriceCursor(priceOf(last), last.ID)
+		} else {
+			pinnedOrder := 0
+			if profileOrder {
+				pinnedOrder = last.PinnedOrder
+			}
+			page.NextOffset = domain.EncodeSavedStarGiftListCursor(pinnedOrder, last.Date, last.ID)
 		}
-		page.NextOffset = domain.EncodeSavedStarGiftListCursor(pinnedOrder, last.ID)
 	}
 	page.Gifts = out
 	return page, nil
@@ -548,7 +630,7 @@ func (s *StarGiftStore) CountByOwner(_ context.Context, owner domain.Peer) (int,
 	defer s.mu.Unlock()
 	n := 0
 	for _, g := range s.gifts {
-		if g.Owner == owner && g.LifecycleStatus.Live() && !g.Unsaved {
+		if g.Owner == owner && g.LifecycleStatus.Live() {
 			n++
 		}
 	}
@@ -950,4 +1032,8 @@ func (s *StarGiftStore) savedStarGiftMatchesRef(g domain.SavedStarGift, ref doma
 	default:
 		return false
 	}
+}
+
+func atOrBeforeProfileCursor(cursor domain.SavedStarGiftListCursor, g domain.SavedStarGift) bool {
+	return g.Date > cursor.Date || (g.Date == cursor.Date && g.ID >= cursor.ID)
 }

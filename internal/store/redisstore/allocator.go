@@ -10,7 +10,7 @@ import (
 	"telesrv/internal/store"
 )
 
-// BoxIDAllocator 用 Redis INCR 分配 owner 视角的 message box id。
+// BoxIDAllocator uses Redis INCR to allocate owner-visible message box ids.
 type BoxIDAllocator struct {
 	counter counterAllocator
 }
@@ -21,13 +21,8 @@ var _ store.DistributedBoxIDAllocator = (*BoxIDAllocator)(nil)
 // cross-process private-send microbatch path.
 func (*BoxIDAllocator) DistributedBoxIDAllocation() {}
 
-// ChannelIDAllocator 用 Redis INCR 分配全局 channel/supergroup id。
+// ChannelIDAllocator uses Redis INCR to allocate global channel/supergroup ids.
 type ChannelIDAllocator struct {
-	counter counterAllocator
-}
-
-// ChannelMessageIDAllocator 用 Redis INCR 分配 channel 维度 message id。
-type ChannelMessageIDAllocator struct {
 	counter counterAllocator
 }
 
@@ -84,7 +79,7 @@ return tonumber(current)
 `)
 )
 
-// NewBoxIDAllocator 创建 Redis-backed message box id allocator。
+// NewBoxIDAllocator creates a Redis-backed message box id allocator.
 func NewBoxIDAllocator(c *redis.Client, source store.CounterSource) *BoxIDAllocator {
 	return &BoxIDAllocator{counter: counterAllocator{
 		c:      c,
@@ -94,7 +89,7 @@ func NewBoxIDAllocator(c *redis.Client, source store.CounterSource) *BoxIDAlloca
 	}}
 }
 
-// NewChannelIDAllocator 创建 Redis-backed channel id allocator。
+// NewChannelIDAllocator creates a Redis-backed channel id allocator.
 func NewChannelIDAllocator(c *redis.Client, source store.CounterSource) *ChannelIDAllocator {
 	return &ChannelIDAllocator{counter: counterAllocator{
 		c:      c,
@@ -104,26 +99,12 @@ func NewChannelIDAllocator(c *redis.Client, source store.CounterSource) *Channel
 	}}
 }
 
-// NewChannelMessageIDAllocator 创建 Redis-backed channel message id allocator。
-func NewChannelMessageIDAllocator(c *redis.Client, source store.CounterSource) *ChannelMessageIDAllocator {
-	return &ChannelMessageIDAllocator{counter: counterAllocator{
-		c:      c,
-		source: source,
-		key:    channelMessageIDKey,
-		name:   "channel_msg_id",
-	}}
-}
-
 func boxIDKey(userID int64) string {
 	return fmt.Sprintf("counter:box_id:{%d}", userID)
 }
 
 func channelIDKey(_ int64) string {
 	return "counter:channel_id"
-}
-
-func channelMessageIDKey(channelID int64) string {
-	return fmt.Sprintf("counter:channel_msg_id:{%d}", channelID)
 }
 
 func (a *BoxIDAllocator) NextBoxID(ctx context.Context, userID int64) (int, error) {
@@ -238,9 +219,10 @@ func (a *ChannelIDAllocator) NextChannelID(ctx context.Context) (int64, error) {
 	return a.counter.next(ctx, 1)
 }
 
-// NextChannelIDAtLeast 把计数器至少顶到 floor 后再分配下一个 id。
-// 用于撞主键自愈：Redis 快照回退或测试 fallback 分配器绕过 Redis 写库
-// 后，计数器可能落后于 channels 表真实最大 id。
+// NextChannelIDAtLeast bumps the counter to at least floor before allocating the next id.
+// Used for primary-key collision self-healing: after a Redis snapshot rollback or when a test
+// fallback allocator bypasses Redis and writes to the DB, the counter may lag behind the real
+// max id in the channels table.
 func (a *ChannelIDAllocator) NextChannelIDAtLeast(ctx context.Context, floor int64) (int64, error) {
 	if a.counter.c == nil {
 		return 0, fmt.Errorf("redis channel_id counter: nil client")
@@ -254,16 +236,6 @@ func (a *ChannelIDAllocator) NextChannelIDAtLeast(ctx context.Context, floor int
 
 func (a *ChannelIDAllocator) CurrentChannelID(ctx context.Context) (int64, error) {
 	return a.counter.current(ctx, 1)
-}
-
-func (a *ChannelMessageIDAllocator) NextChannelMessageID(ctx context.Context, channelID int64) (int, error) {
-	v, err := a.counter.next(ctx, channelID)
-	return int(v), err
-}
-
-func (a *ChannelMessageIDAllocator) CurrentChannelMessageID(ctx context.Context, channelID int64) (int, error) {
-	v, err := a.counter.current(ctx, channelID)
-	return int(v), err
 }
 
 func (a counterAllocator) next(ctx context.Context, userID int64) (int64, error) {

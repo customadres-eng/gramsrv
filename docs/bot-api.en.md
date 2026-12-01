@@ -36,6 +36,7 @@ Russian version of this document: [bot-api.ru.md](./bot-api.ru.md).
 | Method endpoint | `http(s)://<host>/bot<TOKEN>/<METHOD>` |
 | File download | `http(s)://<host>/file/bot<TOKEN>/<file_path>` |
 | Listener setting | `TELESRV_BOT_API_ADDR`; an empty value disables the gateway |
+| Public address shown by BotFather | `TELESRV_BOT_API_PUBLIC_URL`; empty shows none |
 | Request body limit | 25 MiB upload + 1 MiB overhead (`FILE_TOO_BIG`) |
 | Accepted content types | `application/json`, `multipart/form-data`, `application/x-www-form-urlencoded` |
 
@@ -126,8 +127,6 @@ Markers the gateway can return directly:
 | `USER_PERMISSION_DENIED` | 403 | emoji status without the required user grant |
 | `PREMIUM_ACCOUNT_REQUIRED` | 400 | emoji status without Premium |
 | `PREMIUM_GIFT_SELF_INVALID`, `PREMIUM_GIFT_CODE_INVALID`, `BALANCE_TOO_LOW`, `STAR_COUNT_INVALID`, `MONTH_COUNT_INVALID` | 400 | premium gift problems |
-| `GIFT_ID_INVALID`, `GIFT_NOT_AVAILABLE`, `GIFT_UPGRADE_UNAVAILABLE` | 400 | unsellable gift or upgrade |
-| `STAR_GIFT_UNAVAILABLE` | 500 | gift catalog or journal unreachable |
 | `IDEMPOTENCY_KEY_INVALID` | 400 | conflicting `request_id`/`Idempotency-Key`, or bad charset/length |
 | `PAYMENT_FORM_INVALID` | 400 | payment form rejected |
 | `CHAT_WRITE_FORBIDDEN`, `CHAT_ADMIN_REQUIRED` | 400 | rights missing |
@@ -137,7 +136,7 @@ Markers the gateway can return directly:
 
 ## Method summary
 
-Implemented (39 methods + 1 file route):
+Implemented (40 methods + 1 file route):
 
 | Group | Methods |
 |---|---|
@@ -146,7 +145,8 @@ Implemented (39 methods + 1 file route):
 | Text | `sendMessage`, `sendRichMessage` |
 | Media | `sendPhoto`, `sendAnimation`, `sendAudio`, `sendDocument`, `sendLivePhoto`, `sendSticker`, `sendVideo`, `sendVideoNote`, `sendVoice` |
 | Location | `sendContact`, `sendLocation`, `sendVenue` |
-| Edit/delete | `editMessageText`, `deleteMessage` |
+| Edit/delete | `editMessageText`, `editMessageCaption`, `editMessageReplyMarkup`, `deleteMessage` |
+| Chat actions | `sendChatAction` |
 | Ephemeral edit/delete | `editEphemeralMessageText`, `editEphemeralMessageMedia`, `editEphemeralMessageCaption`, `editEphemeralMessageReplyMarkup`, `deleteEphemeralMessage` |
 | Callback | `answerCallbackQuery` |
 | Files | `getFile`, `GET /file/bot<TOKEN>/<file_path>` |
@@ -154,7 +154,6 @@ Implemented (39 methods + 1 file route):
 | Menus & status | `setChatMenuButton`, `getChatMenuButton`, `setUserEmojiStatus` |
 | Web apps & inline | `answerWebAppQuery`, `savePreparedInlineMessage` |
 | Payments | `giftPremiumSubscription` |
-| Gifts | `getAvailableGifts`, `sendGift` |
 | Blocked by design | `answerShippingQuery` (HTTP 501) |
 
 ## Updates
@@ -381,7 +380,7 @@ file references, or HTTPS URLs (`FILE_ID_INVALID` otherwise).
 
 ### `editMessageText`
 
-The single edit method. It covers both ordinary and rich text edits, and both
+The main edit method. It covers both ordinary and rich text edits, and both
 chat messages and inline messages.
 
 | Parameter | Type | Notes |
@@ -398,9 +397,39 @@ For an `inline_message_id` the result is a boolean; for a chat message it is
 the updated `Message`. An edit that changes nothing returns
 `MESSAGE_NOT_MODIFIED`.
 
-There is no `editMessageCaption`, `editMessageMedia`, `editMessageReplyMarkup`,
-`editMessageLiveLocation`, or `stopMessageLiveLocation` — use
-`editMessageText` (or the ephemeral variants) instead.
+### `editMessageCaption`
+
+| Parameter | Type | Notes |
+|---|---|---|
+| `chat_id` + `message_id` | | required; `inline_message_id` is not supported yet (`INLINE_MESSAGE_ID_UNSUPPORTED`) |
+| `caption` | string | up to 1024 characters; omitted or empty removes the caption |
+| `parse_mode`, `caption_entities` | | as in `sendPhoto` |
+| `reply_markup` | object | inline only; omitted keeps the keyboard, empty clears it |
+
+Only a photo or document message (photo, video, animation, audio, voice,
+file) has a caption; a text message returns `MESSAGE_HAS_NO_CAPTION`. Returns
+the updated `Message`. Works in private chats and in channels/supergroups.
+
+### `editMessageReplyMarkup`
+
+`chat_id` + `message_id` (no `inline_message_id` yet) and an optional inline
+`reply_markup`. Only the keyboard changes; an omitted `reply_markup` removes
+it. Returns the updated `Message`.
+
+There is no `editMessageMedia`, `editMessageLiveLocation`, or
+`stopMessageLiveLocation` — use `editMessageText` (or the ephemeral variants)
+instead.
+
+### `sendChatAction`
+
+| Parameter | Type | Notes |
+|---|---|---|
+| `chat_id` | integer | a private chat, or a channel/supergroup where the bot is a member |
+| `action` | string | `typing`, `upload_photo`, `record_video`, `upload_video`, `record_voice`, `upload_voice`, `upload_document`, `choose_sticker`, `find_location`, `record_video_note`, `upload_video_note` |
+| `message_thread_id` | integer | forum topic, optional |
+
+Returns `true`. The status is transient, like MTProto `messages.setTyping`:
+nothing is stored. `business_connection_id` is not supported.
 
 ### `deleteMessage`
 
@@ -448,10 +477,17 @@ Streams the file, chunk by chunk, with the stored MIME type and
 `certificate` (and any uploaded certificate part) is rejected with
 `CERTIFICATE_PINNING_UNSUPPORTED`; use a publicly trusted certificate.
 `ip_address` is rejected with `IP_ADDRESS_UNSUPPORTED` — the gateway uses the
-configured address list.
+DNS address list. Before each connection, every resolved IP must be public;
+loopback, private, link-local and reserved addresses are blocked. Connections
+use the validated numeric IP, and HTTP proxy environment variables are ignored.
+For trusted self-hosted bots that need internal destinations, explicitly set
+`TELESRV_BOT_API_WEBHOOK_ALLOW_PRIVATE_NETWORKS=true`. This grants **every bot**
+access to the server's internal network; leave it disabled on multi-user servers.
+Blocked delivery is reported through `getWebhookInfo` and retried normally.
 
-Setting a webhook while `getUpdates` is long-polling, or while a delivery is
-in flight, returns `409 CONFLICT`.
+Setting a webhook while `getUpdates` is long-polling returns `409 CONFLICT`.
+While a delivery is in flight, `setWebhook` waits up to 20 seconds for it to
+finish and returns `409 CONFLICT` only if the delivery is still running.
 
 Delivery behaviour:
 
@@ -474,7 +510,9 @@ Returns `url`, `has_custom_certificate` (always `false` here),
 
 ### `deleteWebhook`
 
-`drop_pending_updates` is optional. Returns `409` while a delivery is active.
+`drop_pending_updates` is optional. Like `setWebhook`, it waits up to 20
+seconds for an in-flight delivery and returns `409` only if that delivery is
+still running.
 
 ## Methods: menus, emoji status, web apps
 
@@ -510,109 +548,6 @@ answer produced one.
 `allow_channel_chats`. Returns `{id, expiration_date}`.
 
 ## Methods: payments
-
-### `getAvailableGifts`
-
-The gift catalog available to the bot. Takes no parameters.
-
-Returns a `Gifts` object whose `gifts` array holds one `Gift` per entry:
-
-| Field | Type | Present when |
-|---|---|---|
-| `id` | string | always; this is the `gift_id` to pass when sending the gift |
-| `sticker` | `Sticker` | always, when the gift carries a sticker |
-| `star_count` | integer | always; the gift price in Stars |
-| `upgrade_star_count` | integer | only while a collectible upgrade is actually purchasable |
-| `total_count` | integer | limited gifts only |
-| `remaining_count` | integer | limited gifts only |
-
-```json
-{
-  "ok": true,
-  "result": {
-    "gifts": [
-      {
-        "id": "123456789",
-        "sticker": {"file_id": "...", "type": "regular", "width": 512, "height": 512},
-        "star_count": 15,
-        "upgrade_star_count": 10,
-        "total_count": 1000,
-        "remaining_count": 734
-      }
-    ]
-  }
-}
-```
-
-The source is the same enabled catalog MTProto `payments.getStarGifts` serves,
-so an `id` read here is also accepted by the MTProto checkout.
-`upgrade_star_count` is omitted once the unique-gift supply is exhausted: a price
-the server would then refuse is worse than no field at all. `total_count` and
-`remaining_count` are limited-gift inventory and are absent for unlimited gifts.
-
-The list is deliberately not filtered by availability: a sold-out gift and a gift
-that has not been released yet both stay in the result, and `remaining_count` is
-what tells a bot they cannot be bought right now. Availability is enforced in the
-purchase transaction.
-
-The intended flow is to read the id rather than hardcode it:
-
-```
-getAvailableGifts() → gifts[] → pick a gift → gift.id → send the gift
-```
-
-A deployment without a gift catalog answers HTTP `501 METHOD_NOT_FOUND`.
-
-### `sendGift`
-
-Buys a Star Gift out of the bot's Stars balance and sends it to a user or a
-channel. Answers `true`.
-
-| Parameter | Type | Notes |
-|---|---|---|
-| `gift_id` | string | required; an `id` from `getAvailableGifts` |
-| `user_id` | integer | user recipient; mutually exclusive with `chat_id` |
-| `chat_id` | integer | channel recipient (`-100...`); mutually exclusive with `user_id` |
-| `pay_for_upgrade` | bool | also buy the collectible upgrade of the gift |
-| `text` | string | up to 128 characters, shown together with the gift |
-| `text_parse_mode`, `text_entities` | | restricted entity set |
-| `request_id` | string | telesrv extension for idempotency |
-
-Exactly one of `user_id` / `chat_id` is required: neither is
-`CHAT_ID_INVALID`, both is `CHAT_ID_INVALID` too. Sending a gift to the bot
-itself, to another bot, to a frozen or to a system account is
-`USER_ID_INVALID`. In a channel the bot must have access, otherwise
-`CHAT_ID_INVALID`: a channel gift does not pass through the ordinary
-post-permission check, so the gateway performs that check itself.
-
-The transaction is exactly the MTProto `payments.sendStarsForm` one — catalog,
-payment form, Stars debit, collectible rights and the service message to the
-recipient. Hence the error codes:
-
-| Situation | Error |
-|---|---|
-| gift is unknown, sold out, exhausted, unreleased, auction-only or support-only | `GIFT_NOT_AVAILABLE` |
-| no upgrade configured, or the upgrade supply is exhausted | `GIFT_UPGRADE_UNAVAILABLE` |
-| Premium-only gift and the bot has no Premium | `PREMIUM_ACCOUNT_REQUIRED` |
-| not enough Stars | `BALANCE_TOO_LOW` |
-| recipient is frozen | `USER_PRIVACY_RESTRICTED` |
-| same `request_id` with a different request | `IDEMPOTENCY_KEY_INVALID` |
-| catalog or journal unreachable | `STAR_GIFT_UNAVAILABLE` (HTTP 500) |
-
-Availability is checked twice: here against the catalog, and again under a lock
-in the purchase transaction, so two bots racing for the last limited gift cannot
-drive the remaining count negative.
-
-Idempotency is the same extension as `giftPremiumSubscription`: send an
-`Idempotency-Key` HTTP header (or the local `request_id` field), charset
-`[A-Za-z0-9]` plus `-`, `_`, `.`, `:` up to 128 characters. Replaying the same
-request returns `true` and does **not** charge Stars again; replaying it with a
-different recipient, gift, upgrade flag or text is
-`IDEMPOTENCY_KEY_INVALID`. Without a key every retry buys the gift again.
-
-The Premium requirement is checked against the bot's real status rather than
-assumed, so a bot cannot buy a Premium-only gift. The official way to grant
-Premium to a user is `giftPremiumSubscription`.
 
 ### `giftPremiumSubscription`
 
@@ -726,12 +661,13 @@ units, unknown types are `ENTITY_TYPE_UNSUPPORTED`.
 Every other official method returns HTTP `404 METHOD_NOT_FOUND`. The most
 commonly reached ones:
 
-- editing: `editMessageCaption`, `editMessageMedia`,
-  `editMessageReplyMarkup`, `editMessageLiveLocation`,
-  `stopMessageLiveLocation`, `stopPoll`;
+- editing: `editMessageMedia`, `editMessageLiveLocation`,
+  `stopMessageLiveLocation`, `stopPoll`, and `inline_message_id` for
+  `editMessageCaption` / `editMessageReplyMarkup`;
 - media groups and the rest of the `send*` surface: `sendMediaGroup`,
-  `sendPoll`, `sendDice`, `sendGame`, `sendChatAction`;
-- payments: `createInvoiceLink`, `getStarTransactions`, `getMyStarBalance`;
+  `sendPoll`, `sendDice`, `sendGame`;
+- payments: `createInvoiceLink`, `sendInvoice`, `answerPreCheckoutQuery`,
+  `answerShippingQuery`, `getStarTransactions`, `refundStarPayment`;
 - chat administration: `banChatMember`, `unbanChatMember`,
   `restrictChatMember`, `promoteChatMember`, `setChatPermissions`,
   `setChatPhoto`, `deleteChatPhoto`, `pinChatMessage`, `unpinChatMessage`,

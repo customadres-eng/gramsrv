@@ -616,6 +616,8 @@ type upgradeReplayRPCService struct {
 	result       domain.StarGiftUpgradeResult
 	upgradeCalls int
 	previewCalls int
+	preview      domain.StarGiftUpgradePreview
+	previewFound bool
 	lastRequest  domain.StarGiftUpgradeRequest
 }
 
@@ -632,7 +634,7 @@ func (s *upgradeReplayRPCService) UpgradeReceipt(_ context.Context, userID int64
 
 func (s *upgradeReplayRPCService) CollectiblePreview(context.Context, int64) (domain.StarGiftUpgradePreview, bool, error) {
 	s.previewCalls++
-	return domain.StarGiftUpgradePreview{}, false, nil
+	return s.preview, s.previewFound, nil
 }
 
 func (s *upgradeReplayRPCService) Upgrade(_ context.Context, req domain.StarGiftUpgradeRequest) (domain.StarGiftUpgradeResult, error) {
@@ -1495,15 +1497,15 @@ func TestStarGiftCollectionsCRUDFilterOrderAndPin(t *testing.T) {
 	}
 }
 
-// 完整 star gift saga：catalog → getPaymentForm(paymentFormStarGift) → sendStarsForm(扣费+服务消息
-// +paymentResult) → 收礼人 getSavedStarGifts → save/convert。
+// Full star gift saga: catalog -> getPaymentForm(paymentFormStarGift) -> sendStarsForm(charge +
+// service message + paymentResult) -> recipient getSavedStarGifts -> save/convert.
 func TestStarGiftSaga(t *testing.T) {
 	r, sender, recipient, gift := starGiftTestRouter(t)
 	ctx := context.Background()
 	senderCtx := WithUserID(ctx, sender.ID)
 	recipientCtx := WithUserID(ctx, recipient.ID)
 
-	// 1. 目录。
+	// 1. Catalog.
 	catRes, err := r.onPaymentsGetStarGifts(senderCtx, 0)
 	if err != nil {
 		t.Fatalf("getStarGifts: %v", err)
@@ -1515,12 +1517,13 @@ func TestStarGiftSaga(t *testing.T) {
 	if g, ok := cat.Gifts[0].(*tg.StarGift); !ok || g.ID != gift.ID || g.Stars != 50 {
 		t.Fatalf("catalog gift = %#v, want id %d stars 50", cat.Gifts[0], gift.ID)
 	}
-	// 即便 hash 命中也始终回完整目录（DrKLO force-stop 后保留 hash 但丢礼物缓存，
-	// 返 NotModified 会让送礼选择器永远空）。
+	// Even on a hash match the full catalog is always returned (after a DrKLO force-stop the hash is
+	// kept but the gift cache is lost, so returning NotModified would leave the gift picker empty
+	// forever).
 	if again, err := r.onPaymentsGetStarGifts(senderCtx, cat.Hash); err != nil {
 		t.Fatalf("getStarGifts hash: %v", err)
 	} else if full, ok := again.(*tg.PaymentsStarGifts); !ok || len(full.Gifts) != 1 {
-		t.Fatalf("hash match = %T, want full catalog (不返 NotModified)", again)
+		t.Fatalf("hash match = %T, want full catalog (does not return NotModified)", again)
 	}
 
 	inv := &tg.InputInvoiceStarGift{
@@ -1529,27 +1532,27 @@ func TestStarGiftSaga(t *testing.T) {
 		GiftID:   gift.ID,
 	}
 
-	// 2. getPaymentForm → paymentFormStarGift（XTR + 非空 prices）。
+	// 2. getPaymentForm -> paymentFormStarGift (XTR + non-empty prices).
 	formRes, err := r.onPaymentsGetPaymentForm(senderCtx, &tg.PaymentsGetPaymentFormRequest{Invoice: inv})
 	if err != nil {
 		t.Fatalf("getPaymentForm: %v", err)
 	}
 	form, ok := formRes.(*tg.PaymentsPaymentFormStarGift)
 	if !ok {
-		t.Fatalf("form = %T, want *tg.PaymentsPaymentFormStarGift (TDesktop 单分支 match)", formRes)
+		t.Fatalf("form = %T, want *tg.PaymentsPaymentFormStarGift (TDesktop single-branch match)", formRes)
 	}
 	if form.Invoice.Currency != "XTR" || len(form.Invoice.Prices) != 1 || form.Invoice.Prices[0].Amount != 50 {
 		t.Fatalf("form invoice = %+v, want XTR + 1 price 50", form.Invoice)
 	}
 
-	// 3. sendStarsForm → paymentResult（扣费 + 服务消息 + updateStarsBalance）。
+	// 3. sendStarsForm -> paymentResult (charge + service message + updateStarsBalance).
 	payRes, err := r.onPaymentsSendStarsForm(senderCtx, &tg.PaymentsSendStarsFormRequest{FormID: form.FormID, Invoice: inv})
 	if err != nil {
 		t.Fatalf("sendStarsForm: %v", err)
 	}
 	pay, ok := payRes.(*tg.PaymentsPaymentResult)
 	if !ok {
-		t.Fatalf("pay result = %T, want *tg.PaymentsPaymentResult (DrKLO 强转)", payRes)
+		t.Fatalf("pay result = %T, want *tg.PaymentsPaymentResult (DrKLO hard-cast)", payRes)
 	}
 	updates, ok := pay.Updates.(*tg.Updates)
 	if !ok {
@@ -1572,14 +1575,14 @@ func TestStarGiftSaga(t *testing.T) {
 		}
 	}
 	if !hasBalance || !hasGiftMsg {
-		t.Fatalf("pay updates: balance=%v giftMsg=%v, want both (崩溃约束:必返合法 Updates)", hasBalance, hasGiftMsg)
+		t.Fatalf("pay updates: balance=%v giftMsg=%v, want both (crash constraint: must return valid Updates)", hasBalance, hasGiftMsg)
 	}
-	// 送礼人余额扣 50。
+	// The sender's balance is debited by 50.
 	if bal, _ := r.deps.Stars.GetBalance(ctx, sender.ID); bal.Balance != 950 {
 		t.Fatalf("sender balance = %d, want 950", bal.Balance)
 	}
 
-	// 4. 收礼人 getSavedStarGifts。
+	// 4. Recipient getSavedStarGifts.
 	savedRes, err := r.onPaymentsGetSavedStarGifts(recipientCtx, &tg.PaymentsGetSavedStarGiftsRequest{Peer: &tg.InputPeerSelf{}})
 	if err != nil {
 		t.Fatalf("getSavedStarGifts: %v", err)
@@ -1612,23 +1615,24 @@ func TestStarGiftSaga(t *testing.T) {
 		t.Fatalf("saved gift users = %+v, want anonymous sender %d for receiver", savedRes.Users, sender.ID)
 	}
 
-	// 4b. 收礼人 userFull 必须带 stargifts_count（否则客户端资料页 Gifts 区段不出现）。
+	// 4b. The recipient's userFull must carry stargifts_count (otherwise the Gifts section does not
+	// appear on the client profile page).
 	fullRes, err := r.onUsersGetFullUser(senderCtx, &tg.InputUser{UserID: recipient.ID, AccessHash: recipient.AccessHash})
 	if err != nil {
 		t.Fatalf("getFullUser: %v", err)
 	}
 	if cnt, ok := fullRes.FullUser.GetStargiftsCount(); !ok || cnt != 1 {
-		t.Fatalf("recipient userFull stargifts_count = %d ok %v, want 1 (资料页 Gifts 门控)", cnt, ok)
+		t.Fatalf("recipient userFull stargifts_count = %d ok %v, want 1 (profile Gifts gating)", cnt, ok)
 	}
 
-	// 5. saveStarGift（隐藏）。
+	// 5. saveStarGift (hide).
 	if ok, err := r.onPaymentsSaveStarGift(recipientCtx, &tg.PaymentsSaveStarGiftRequest{
 		Unsave: true, Stargift: &tg.InputSavedStarGiftUser{MsgID: msgID},
 	}); err != nil || !ok {
 		t.Fatalf("saveStarGift hide = %v err %v", ok, err)
 	}
 
-	// 6. convertStarGift（转回 Stars，收礼人 +50）。
+	// 6. convertStarGift (back to Stars, recipient +50).
 	recipBefore, _ := r.deps.Stars.GetBalance(ctx, recipient.ID)
 	if ok, err := r.onPaymentsConvertStarGift(recipientCtx, &tg.InputSavedStarGiftUser{MsgID: msgID}); err != nil || !ok {
 		t.Fatalf("convertStarGift = %v err %v", ok, err)
@@ -1637,12 +1641,12 @@ func TestStarGiftSaga(t *testing.T) {
 	if recipAfter.Balance != recipBefore.Balance+50 {
 		t.Fatalf("recipient balance %d -> %d, want +50", recipBefore.Balance, recipAfter.Balance)
 	}
-	// 转换后从列表消失。
+	// After conversion it disappears from the list.
 	afterRes, _ := r.onPaymentsGetSavedStarGifts(recipientCtx, &tg.PaymentsGetSavedStarGiftsRequest{Peer: &tg.InputPeerSelf{}})
 	if afterRes.Count != 0 {
 		t.Fatalf("saved gifts after convert = %d, want 0", afterRes.Count)
 	}
-	// 重复转换被拒。
+	// A duplicate conversion is rejected.
 	if _, err := r.onPaymentsConvertStarGift(recipientCtx, &tg.InputSavedStarGiftUser{MsgID: msgID}); err == nil {
 		t.Fatalf("double convert should error")
 	}
@@ -1714,8 +1718,9 @@ func TestStarGiftAutoSavePrivacyCreatesPendingGiftUntilRecipientApproves(t *test
 	}
 }
 
-// 频道 star gift saga：channel peer 能付款发送，但不生成频道历史消息；
-// saved gift 用 inputSavedStarGiftChat.saved_id 定位，Recent Actions 用 admin log 快照承载。
+// Channel star gift saga: a channel peer can pay and send, but no channel history message is
+// produced; the saved gift is located by inputSavedStarGiftChat.saved_id, and Recent Actions is
+// carried by an admin log snapshot.
 func TestStarGiftChannelSaga(t *testing.T) {
 	r, sender, owner, gift := starGiftTestRouter(t)
 	ctx := context.Background()
@@ -1942,7 +1947,7 @@ func TestStarGiftChannelSaga(t *testing.T) {
 	}
 }
 
-// 余额不足 → sendStarsForm 返回 BALANCE_TOO_LOW（不发礼、不扣费）。
+// Insufficient balance -> sendStarsForm returns BALANCE_TOO_LOW (no gift sent, no charge).
 func TestStarGiftInsufficientBalance(t *testing.T) {
 	ctx := context.Background()
 	users := memory.NewUserStore()
@@ -1970,7 +1975,7 @@ func TestStarGiftInsufficientBalance(t *testing.T) {
 	if _, err := r.onPaymentsSendStarsForm(senderCtx, &tg.PaymentsSendStarsFormRequest{FormID: form.FormID, Invoice: inv}); !tgerr.Is(err, "BALANCE_TOO_LOW") {
 		t.Fatalf("over-budget gift should error BALANCE_TOO_LOW")
 	}
-	// 余额未变。
+	// Balance unchanged.
 	if bal, _ := r.deps.Stars.GetBalance(ctx, sender.ID); bal.Balance != 1000 {
 		t.Fatalf("sender balance = %d, want 1000 unchanged", bal.Balance)
 	}
@@ -2238,5 +2243,133 @@ func TestSavedStarGiftAnonymousDetailsVisibleOnlyToReceiver(t *testing.T) {
 	}
 	if ids := savedStarGiftUserIDs(viewerID, []domain.SavedStarGift{gift}); len(ids) != 0 {
 		t.Fatalf("anonymous sender user leaked to profile viewer: %v", ids)
+	}
+}
+
+// tombstoneUsersService overlays the account lifecycle tombstone on top of a live
+// users service. In-memory stores have no deletion boundary of their own, so this
+// is how the RPC layer is shown a deleted owner.
+type tombstoneUsersService struct {
+	UsersService
+	deletedIDs map[int64]bool
+}
+
+func (s tombstoneUsersService) ByID(ctx context.Context, currentUserID, userID int64) (domain.User, bool, error) {
+	u, found, err := s.UsersService.ByID(ctx, currentUserID, userID)
+	if err != nil || !found || !s.deletedIDs[userID] {
+		return u, found, err
+	}
+	u.Deleted = true
+	u.DeletedAt = time.Now().Unix()
+	return u.DeletedTombstone(), true, nil
+}
+
+// A deleted account is a tombstone everywhere, gifts included: its profile must
+// not expose what it once owned, NFT gifts in particular, or the client keeps
+// rendering a dead account as a collector.
+func TestDeletedAccountProfileHidesGifts(t *testing.T) {
+	r, sender, recipient, gift := starGiftTestRouter(t)
+	ctx := context.Background()
+	viewerCtx := WithUserID(ctx, sender.ID)
+	ownerPeer := domain.Peer{Type: domain.PeerTypeUser, ID: recipient.ID}
+	unique := domain.UniqueStarGift{ID: 9901, GiftID: gift.ID, Title: "Cake", Slug: "cake-1", Num: 1,
+		Owner: ownerPeer, GiftAddress: "0xabc", OwnerAddress: "0xdef"}
+	if _, err := r.deps.Gifts.RecordSavedGift(ctx, domain.SavedStarGift{
+		Owner: ownerPeer, GiftID: gift.ID, RevisionID: gift.RevisionID, MsgID: 91, Date: 1700000091,
+		UniqueGiftID: unique.ID, Unique: &unique,
+	}); err != nil {
+		t.Fatalf("record NFT gift: %v", err)
+	}
+	req := &tg.PaymentsGetSavedStarGiftsRequest{
+		Peer:  &tg.InputPeerUser{UserID: recipient.ID, AccessHash: recipient.AccessHash},
+		Limit: 10,
+	}
+	live, err := r.onPaymentsGetSavedStarGifts(viewerCtx, req)
+	if err != nil {
+		t.Fatalf("live profile gifts: %v", err)
+	}
+	if live.Count != 1 || len(live.Gifts) != 1 {
+		t.Fatalf("live profile gifts = %d/%d, want the NFT gift to be visible before deletion", live.Count, len(live.Gifts))
+	}
+	// The by-reference endpoint resolves an owner before reading, so it shares the
+	// same tombstone rule. A deleted owner must hide the gift there too.
+	r.deps.Users = tombstoneUsersService{UsersService: r.deps.Users, deletedIDs: map[int64]bool{recipient.ID: true}}
+	if !r.starGiftOwnerDeleted(ctx, sender.ID, ownerPeer) {
+		t.Fatal("deleted gift owner was not recognised as a tombstone")
+	}
+	if r.starGiftOwnerDeleted(ctx, sender.ID, domain.Peer{Type: domain.PeerTypeUser, ID: sender.ID}) {
+		t.Fatal("the viewer's own account must never be treated as a tombstone")
+	}
+	deleted, err := r.onPaymentsGetSavedStarGifts(viewerCtx, req)
+	if err != nil {
+		t.Fatalf("deleted profile gifts: %v", err)
+	}
+	if deleted.Count != 0 || len(deleted.Gifts) != 0 {
+		t.Fatalf("deleted profile gifts = %d/%d, want an empty tombstone profile", deleted.Count, len(deleted.Gifts))
+	}
+}
+
+func TestStarGiftFreeUpgradeRPCRequiresFreePublishedPool(t *testing.T) {
+	for _, price := range []int64{0, 25} {
+		t.Run(fmt.Sprint(price), func(t *testing.T) {
+			r, sender, owner, gift := starGiftTestRouter(t)
+			peer := domain.Peer{Type: domain.PeerTypeUser, ID: owner.ID}
+			saved := domain.SavedStarGift{ID: 47, Owner: peer, FromUserID: sender.ID, GiftID: gift.ID, RevisionID: gift.RevisionID, MsgID: 105}
+			service := &upgradeReplayRPCService{GiftsService: r.deps.Gifts, saved: saved, previewFound: true, preview: domain.StarGiftUpgradePreview{UpgradeStars: price, SupplyTotal: 2}, result: domain.StarGiftUpgradeResult{Saved: saved, Send: domain.SendPrivateTextResult{RecipientMessage: domain.Message{ID: 107, OwnerUserID: owner.ID, Peer: domain.Peer{Type: domain.PeerTypeUser, ID: sender.ID}, Date: 1700000001}, RecipientEvent: domain.UpdateEvent{UserID: owner.ID, Pts: 42, PtsCount: 1, Date: 1700000001}}}}
+			r.deps.Gifts = service
+			ctx := WithUserID(context.Background(), owner.ID)
+			req := &tg.PaymentsUpgradeStarGiftRequest{Stargift: &tg.InputSavedStarGiftUser{MsgID: saved.MsgID}}
+			_, err := r.onPaymentsUpgradeStarGift(ctx, req)
+			if price > 0 {
+				if err == nil || service.upgradeCalls != 0 {
+					t.Fatal("paid upgrade bypassed payment")
+				}
+				return
+			}
+			if err != nil || service.upgradeCalls != 1 || service.lastRequest.RequirePrepaid || service.lastRequest.ChargeStars != 0 {
+				t.Fatalf("free upgrade req=%+v err=%v", service.lastRequest, err)
+			}
+			// A committed free upgrade must replay after the pool is exhausted or replaced.
+			service.receipt = domain.StarGiftUpgradeReceipt{UserID: owner.ID, SourceSavedGiftID: saved.ID}
+			service.previewFound = false
+			service.saved.UniqueGiftID = 123
+			_, err = r.onPaymentsUpgradeStarGift(ctx, req)
+			if err != nil || service.previewCalls != 1 || service.upgradeCalls != 2 || service.lastRequest.RequirePrepaid {
+				t.Fatalf("free replay req=%+v err=%v", service.lastRequest, err)
+			}
+		})
+	}
+}
+
+func TestStarGiftFreeUpgradeProjectionRequiresAvailablePool(t *testing.T) {
+	for _, available := range []bool{false, true} {
+		gift := domain.StarGift{ID: 1, UpgradeStars: 0}
+		if available {
+			gift.UpgradeTotal = 2
+		}
+		projected := tgStarGift(gift, 1700000000)
+		price, set := projected.GetUpgradeStars()
+		if set != available || price != 0 {
+			t.Fatalf("available=%v price=%d set=%v", available, price, set)
+		}
+	}
+	action := tgMessageActionStarGift(&domain.MessageStarGiftAction{GiftID: 1, CanUpgrade: true}).(*tg.MessageActionStarGift)
+	price, set := action.Gift.(*tg.StarGift).GetUpgradeStars()
+	if !set || price != 0 || !action.CanUpgrade {
+		t.Fatal("free upgrade missing from service message")
+	}
+}
+
+func TestFreeSavedGiftDoesNotAdvertisePaidSponsorshipHash(t *testing.T) {
+	owner := domain.Peer{Type: domain.PeerTypeUser, ID: 1}
+	saved := domain.SavedStarGift{Owner: owner, GiftID: 5, RevisionID: 7, MsgID: 8, PrepaidUpgradeHash: "sponsor"}
+	for _, price := range []int64{0, 25} {
+		catalog := map[int64]domain.StarGift{7: {ID: 5, RevisionID: 7}}
+		available := map[int64]domain.StarGiftCollectibleAvailability{5: {UpgradeStars: price, SupplyTotal: 10}}
+		item := tgSavedStarGifts(2, []domain.SavedStarGift{saved}, catalog, available, 0)[0]
+		_, hasHash := item.GetPrepaidUpgradeHash()
+		if !item.CanUpgrade || hasHash != (price > 0) {
+			t.Fatalf("price=%d can_upgrade=%v sponsorship=%v", price, item.CanUpgrade, hasHash)
+		}
 	}
 }
