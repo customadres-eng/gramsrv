@@ -1,0 +1,35 @@
+name: build-server-amd64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Build telesrv (linux/amd64)
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: amd64
+        run: |
+          go version
+          go build -trimpath -ldflags="-s -w" -o telesrv-amd64 ./cmd/telesrv
+          ls -lh telesrv-amd64
+          strings telesrv-amd64 | grep -m3 'iamxvbaba/td@' || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: telesrv-amd64
+          path: telesrv-amd64
+          retention-days: 7
